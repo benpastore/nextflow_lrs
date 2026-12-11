@@ -17,11 +17,11 @@ process CLAIR3 {
 
     script:
     """
-    #!/bin/bash
+    #!/bin/bash -euo pipefail
 
     name=\$(basename ${bam} .bam)
 
-    MODEL_NAME="r1041_e82_400bps_hac_v600"
+    MODEL_NAME=${params.clair3_model}
     /opt/bin/run_clair3.sh \\
         --bam_fn=${bam} \\
         --ref_fn=${ref} \\
