@@ -84,7 +84,8 @@ process WHATSHAP_PHASE_FAMILY {
     // them. Parents' reads are optional (params.whatshap_family_parent_reads);
     // without them the parents contribute genotypes only.
     //
-    // Genotypes: children's longphase_sv VCFs + parents' Clair3 VCFs, merged.
+    // Genotypes: FAMILY_VCF's merged family VCF (every member's Clair3 VCF,
+    // normalized, merged, missing filled from the gVCFs).
     // Sniffles SVs aren't phased (whatshap phases SNVs/indels only).
     // Run per chromosome in parallel inside this job
     // (params.whatshap_family_jobs at a time), then concatenated.
@@ -94,10 +95,9 @@ process WHATSHAP_PHASE_FAMILY {
     // old per-child trio step) and <family>.family.whatshapphase.vcf.gz.
     input:
         tuple val(ref), val(ref_fai)
-        tuple val(family), val(father), val(mother),
-            val(father_vcf), val(mother_vcf),
-            val(father_bam), val(mother_bam),
-            val(children), val(child_vcfs), val(child_bams)
+        tuple val(family), val(father), val(mother), val(children),
+            val(members), val(member_bams),       // every member + its BAM (same order)
+            path(family_vcf), path(family_tbi)     // FAMILY_VCF
 
     output:
         tuple path("*.trio.whatshapphase.vcf.gz"), path("*.trio.whatshapphase.vcf.gz.tbi"), emit : child_vcfs_ch
@@ -106,15 +106,13 @@ process WHATSHAP_PHASE_FAMILY {
 
     script:
     def kids     = children instanceof List ? children : [children]
-    def kid_vcfs = child_vcfs instanceof List ? child_vcfs : [child_vcfs]
-    def kid_bams = child_bams instanceof List ? child_bams : [child_bams]
+    def mem      = members instanceof List ? members : [members]
+    def mem_bams = member_bams instanceof List ? member_bams : [member_bams]
     def ped_rows = kids.collect { c -> "${family}\\t${c}\\t${father}\\t${mother}\\t0\\t0" }.join("\\n")
-    // "sample:vcf" / "sample:bam" pairs, children first
-    def vcf_pairs = ([kids, kid_vcfs].transpose().collect { c, v -> "${c}:${v}" } +
-                     ["${father}:${father_vcf}", "${mother}:${mother_vcf}"]).join(' ')
-    def bam_pairs = ([kids, kid_bams].transpose().collect { c, b -> "${c}:${b}" } +
-                     (father_bam != 'NONE' ? ["${father}:${father_bam}"] : []) +
-                     (mother_bam != 'NONE' ? ["${mother}:${mother_bam}"] : [])).join(' ')
+    // "sample:bam" pairs; parents' reads only with params.whatshap_family_parent_reads
+    def bam_pairs = [mem, mem_bams].transpose()
+        .findAll { s, b -> s in kids || params.whatshap_family_parent_reads }
+        .collect { s, b -> "${s}:${b}" }.join(' ')
     def n_jobs = Math.max(1, Math.min(task.cpus as int, (params.whatshap_family_jobs ?: 6) as int))
     """
     #!/bin/bash
@@ -125,24 +123,18 @@ process WHATSHAP_PHASE_FAMILY {
     printf "%s\\t%s\\t0\\t0\\t1\\t0\\n" "${family}" "${father}" >> ${family}.ped
     printf "%s\\t%s\\t0\\t0\\t2\\t0\\n" "${family}" "${mother}" >> ${family}.ped
 
-    # 2) ONE multi-sample VCF (whatshap's pedigree mode phases only the
-    #    genotypes in its first positional VCF; further positional files are
-    #    read as phasing evidence). Sample columns must match the .ped IDs.
-    #    A site absent from a member's VCF stays missing (unknown).
-    merge_list=()
-    for pair in ${vcf_pairs}; do
-        s=\${pair%%:*}; f=\${pair#*:}
-        ln -sf "\$f" "gt_\$s.vcf.gz"
-        if [ -e "\$f.tbi" ]; then ln -sf "\$f.tbi" "gt_\$s.vcf.gz.tbi"; else bcftools index -f -t "gt_\$s.vcf.gz"; fi
-        got=\$(bcftools query -l "gt_\$s.vcf.gz" | tr '\\n' ',' | sed 's/,\$//')
-        if [ "\$got" != "\$s" ]; then
-            echo "[WHATSHAP_PHASE_FAMILY] \$f sample column is '\$got', expected '\$s' (family.json ID)" >&2
+    # 2) ONE multi-sample VCF, already built by FAMILY_VCF (whatshap's
+    #    pedigree mode phases only the genotypes in its first positional VCF).
+    #    Sample columns must include every .ped ID.
+    ln -sf ${family_vcf} family.vcf.gz
+    ln -sf ${family_tbi} family.vcf.gz.tbi
+    in_vcf=\$(bcftools query -l family.vcf.gz | tr '\\n' ' ')
+    for s in ${kids.join(' ')} ${father} ${mother}; do
+        if ! echo " \$in_vcf " | grep -q " \$s "; then
+            echo "[WHATSHAP_PHASE_FAMILY] \$s missing from ${family_vcf} (has: \$in_vcf)" >&2
             exit 1
         fi
-        merge_list+=("gt_\$s.vcf.gz")
     done
-    bcftools merge --threads ${task.cpus} -Oz -o family.vcf.gz "\${merge_list[@]}"
-    bcftools index -f -t family.vcf.gz
 
     # 3) reads: pedigree mode assigns reads to samples by @RG SM, so every
     #    BAM needs a read group whose SM is its sample; add one when missing

@@ -216,9 +216,35 @@ def read_parent_classes(path, wanted):
     return out
 
 
+def read_origin_tsv(path):
+    """bin/transmission_hmm.py <child>.origin.tsv.gz ->
+    ({key: (origin, source, de_novo)}, {key: (PAT_HAP, MAT_HAP)}), key = (chrom,pos,ref,alt).
+    PAT_HAP / MAT_HAP = '<parent phase block>:<1|2>' or None."""
+    out, haps = {}, {}
+    if not path or os.path.basename(path) == "NO_FILE" or not os.path.exists(path):
+        return out, haps
+
+    def hap(ps, h):
+        return f"{ps}:{h}" if ps not in (".", "") and h not in (".", "") else None
+
+    with opener(path) as fh:
+        col = {h: i for i, h in enumerate(fh.readline().rstrip("\n").split("\t"))}
+        for line in fh:
+            x = line.rstrip("\n").split("\t")
+            key = (x[col["chrom"]], int(x[col["pos"]]), x[col["ref"]], x[col["alt"]])
+            out[key] = (x[col["origin"]], x[col["origin_source"]], x[col["de_novo"]] == "1")
+            ph = (hap(x[col["father_ps"]], x[col["father_hap"]]), hap(x[col["mother_ps"]], x[col["mother_hap"]]))
+            if ph != (None, None):
+                haps[key] = ph
+    return out, haps
+
+
 class ParentOrigin:
     def __init__(self, small_records, father_vcf, mother_vcf, sv_origin_tsv,
-                 min_informative=3, min_agreement=0.8):
+                 min_informative=3, min_agreement=0.8, origin_tsv=None):
+        # small-variant ORIGIN from the transmission HMM (transmission_hmm.py)
+        # when given; sites it doesn't list fall back to the rules below
+        self.small_origin, self.small_haps = read_origin_tsv(origin_tsv)
         wanted = {(r["chrom"], r["pos"], r["ref"], r["alt"]) for r in small_records}
         self.father = read_parent_classes(father_vcf, wanted)
         self.mother = read_parent_classes(mother_vcf, wanted)
@@ -260,8 +286,8 @@ class ParentOrigin:
                     row = dict(zip(header, line.rstrip("\n").split("\t")))
                     self.sv[row["ID"]] = (row.get("origin", ""), row.get("transmission", ""))
         sys.stderr.write(
-            f"[consolidate_variants] parent of origin: {len(self.block_hp1)}/{len(votes)} phase blocks "
-            f"assigned, {len(self.sv)} SV origin calls\n")
+            f"[consolidate_variants] parent of origin: {len(self.small_origin)} transmission-HMM labels, "
+            f"{len(self.block_hp1)}/{len(votes)} phase blocks assigned, {len(self.sv)} SV origin calls\n")
 
     def parent_classes(self, r):
         key = (r["chrom"], r["pos"], r["ref"], r["alt"])
@@ -285,6 +311,9 @@ class ParentOrigin:
         m = next((calls[c] for c in ("clair3_longphase", "clair3") if c in calls), None)
         if m is None:
             return "unknown", "", False
+        hit = self.small_origin.get((m["chrom"], m["pos"], m["ref"], m["alt"]))
+        if hit:
+            return hit
         cls = gt_class(m["gt"])
         if cls == "hom":
             return "both", "homozygous", False
@@ -300,6 +329,15 @@ class ParentOrigin:
             if hp1:
                 return (hp1 if m["gt"][0] == "1" else OTHER_PARENT[hp1]), "phase_block", de_novo
         return "unknown", "", de_novo
+
+    def haps(self, site, calls):
+        """(PAT_HAP, MAT_HAP) for a small-variant site, from the transmission HMM."""
+        if site["svtype"]:
+            return None, None
+        m = next((calls[c] for c in ("clair3_longphase", "clair3") if c in calls), None)
+        if m is None:
+            return None, None
+        return self.small_haps.get((m["chrom"], m["pos"], m["ref"], m["alt"]), (None, None))
 
     def write_blocks(self, path, sample):
         with open(path, "w") as out:
@@ -451,8 +489,10 @@ def write_master_vcf(output_path, sample, callers, caller_type, sites, origin=No
         out.write('##INFO=<ID=NUM_ASSEMBLY_CALLERS,Number=1,Type=Integer,Description="Number of assembly-based callers that detected this variant">\n')
         if origin is not None:
             out.write('##INFO=<ID=ORIGIN,Number=1,Type=String,Description="Parental haplotype carrying the ALT: paternal, maternal, both (homozygous) or unknown">\n')
-            out.write('##INFO=<ID=ORIGIN_SOURCE,Number=1,Type=String,Description="How ORIGIN was assigned: mendelian, phase_block, homozygous, sv_trio_origin">\n')
+            out.write('##INFO=<ID=ORIGIN_SOURCE,Number=1,Type=String,Description="How ORIGIN was assigned: mendelian, transmission (HMM), homozygous, phase_block, sv_trio_origin (conflict = transmission evidence disagreed)">\n')
             out.write('##INFO=<ID=DE_NOVO,Number=0,Type=Flag,Description="ALT absent from both parents">\n')
+            out.write('##INFO=<ID=PAT_HAP,Number=1,Type=String,Description="Which of the father\'s two haplotypes this child carries here, as <father phase block>:<1|2> (transmission HMM). Comparable between siblings within the same father phase block">\n')
+            out.write('##INFO=<ID=MAT_HAP,Number=1,Type=String,Description="Which of the mother\'s two haplotypes this child carries here, as <mother phase block>:<1|2> (transmission HMM). Comparable between siblings within the same mother phase block">\n')
         out.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype as reported by this caller (phased with | when the caller phased it)">\n')
         out.write('##FORMAT=<ID=PS,Number=1,Type=String,Description="Phase set ID as reported by this caller, if phased">\n')
         out.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(callers) + "\n")
@@ -490,6 +530,11 @@ def write_master_vcf(output_path, sample, callers, caller_type, sites, origin=No
                     info_fields.append(f"ORIGIN_SOURCE={src}")
                 if de_novo:
                     info_fields.append("DE_NOVO")
+                pat_hap, mat_hap = origin.haps(site, calls)
+                if pat_hap:
+                    info_fields.append(f"PAT_HAP={pat_hap}")
+                if mat_hap:
+                    info_fields.append(f"MAT_HAP={mat_hap}")
                 origin_counts[(o, src)] += 1
 
             row = [
@@ -546,7 +591,8 @@ def run_explicit(args):
     if args.father_vcf and args.mother_vcf and "NO_FILE" not in (
             os.path.basename(args.father_vcf), os.path.basename(args.mother_vcf)):
         small = [r for r in all_records if r["caller"] in ("clair3_longphase", "clair3") and not r["svtype"]]
-        origin = ParentOrigin(small, args.father_vcf, args.mother_vcf, args.sv_origin)
+        origin = ParentOrigin(small, args.father_vcf, args.mother_vcf, args.sv_origin,
+                              origin_tsv=args.origin_tsv)
         if args.block_output:
             origin.write_blocks(args.block_output, args.sample)
 
@@ -614,6 +660,8 @@ def main():
     p.add_argument("--mother-vcf", help="Trio mode: mother's Clair3 VCF")
     p.add_argument("--sv-origin", help="Trio mode: bin/sv_trio_origin.py output for this child (SV ORIGIN)")
     p.add_argument("--block-output", help="Trio mode: write per-phase-block HP1 parent assignments here")
+    p.add_argument("--origin-tsv", help="Trio mode: bin/transmission_hmm.py <child>.origin.tsv.gz "
+                   "(small-variant ORIGIN from the transmission HMM; takes precedence)")
     args = p.parse_args()
 
     if args.caller:

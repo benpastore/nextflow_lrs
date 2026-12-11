@@ -10,6 +10,10 @@ process CLAIR3 {
 
     output:
         tuple val(sampleID), path("*.clair3.vcf.gz"), path("*.clair3.vcf.gz.tbi"), emit : clair3_ch
+        // gVCF (reference blocks with GQ): tells "confidently hom-ref" apart
+        // from "no data" when the family is merged (FAMILY_VCF). The plain
+        // VCF is still written -- longphase and everything else use it.
+        tuple val(sampleID), path("*.clair3.gvcf.gz"), emit : clair3_gvcf_ch
 
     script:
     """
@@ -27,9 +31,11 @@ process CLAIR3 {
         --output=\$(pwd) \\
         --include_all_ctgs \\
         --sample_name=${sampleID} \\
+        --gvcf \\
         --use_gpu
-    
+
     mv merge_output.vcf.gz \$name.clair3.vcf.gz
     mv merge_output.vcf.gz.tbi \$name.clair3.vcf.gz.tbi
+    mv merge_output.gvcf.gz \$name.clair3.gvcf.gz
     """
 }

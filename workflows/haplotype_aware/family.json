@@ -9,5 +9,15 @@
         "mother" : "A_parent111",
         "phenotype" : "mild"
     },
+    "C_severe" : {
+        "father" : "C_paternal",
+        "mother" : "C_maternal",
+        "phenotype" : "severe"
+    },
+    "C_mild" : {
+        "father" : "C_paternal",
+        "mother" : "C_maternal",
+        "phenotype" : "mild"
+    },
     "discordant" : {}
 }

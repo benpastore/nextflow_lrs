@@ -25,6 +25,7 @@ process MODIFIER_VARIANTS {
         path(vcfs)
         path(family_json)
         path(ibd_segments, stageAs: 'ibd/*')    // cohort.sib_ibd_segments.tsv, or NO_FILE
+        path(primary_variants, stageAs: 'primary/*')  // chrom pos ref alt, or NO_FILE
         path(gtf)
         path(modifier_common)
         path(cnv_repeat_common)
@@ -52,6 +53,7 @@ process MODIFIER_VARIANTS {
         -family_json ${family_json} \\
         ${sample_vcf_args} \\
         -ibd_segments ${ibd_segments} \\
+        -primary_variants ${primary_variants} \\
         -gtf ${gtf} \\
         -sv_match_dist ${params.modifier_sv_match_dist}
 
@@ -102,5 +104,58 @@ process GENE_RECURRENCE {
         -gene_variants ${gene_variants} \\
         -min_mild ${params.modifier_min_mild} \\
         ${max_af}
+    """
+}
+
+// Final mild vs severe summary (bin/modifier_integration.py): variants,
+// repeats, CNV and methylation per (pair, gene), with the sibs' haplotype
+// sharing there (IBD2 = the difference wasn't inherited), the discordant-
+// sib linkage p, a gene ranking and the candidates' parent of origin.
+// Every evidence input is optional (NO_FILE).
+
+process MODIFIER_INTEGRATION {
+
+    label 'cohort_python'
+    publishDir "${params.results}/10_modifier_analysis", mode: params.publish_mode
+
+    input:
+        path(family_json)
+        path(gtf, stageAs: 'gtf/*')
+        path(ibd_segments, stageAs: 'sharing/*')
+        path(linkage, stageAs: 'linkage/*')
+        path(passing_genes, stageAs: 'variants/*')
+        path(modifier_variants, stageAs: 'variant_tables/*')
+        path(repeat_pairs, stageAs: 'repeat/*')
+        path(cnv_pairs, stageAs: 'cnv/*')
+        path(methylation, stageAs: 'methylation/*')
+        path(modifier_common)
+        path(cnv_repeat_common)
+        path(script)
+
+    output:
+        path("cohort.modifier_evidence.tsv"), emit: evidence_ch
+        path("cohort.modifier_gene_ranking.tsv"), emit: ranking_ch
+        path("cohort.parent_of_origin.tsv"), emit: parent_of_origin_ch
+
+    script:
+    """
+    #!/bin/bash
+    set -euo pipefail
+
+    set +u
+    source activate rnaseq
+    set -u
+
+    python3 ${script} \\
+        -family_json ${family_json} \\
+        -gtf ${gtf} \\
+        -ibd_segments ${ibd_segments} \\
+        -linkage ${linkage} \\
+        -passing_genes ${passing_genes} \\
+        -modifier_variants variant_tables/* \\
+        -repeat_pairs ${repeat_pairs} \\
+        -cnv_pairs ${cnv_pairs} \\
+        -methylation ${methylation} \\
+        -output_prefix cohort
     """
 }

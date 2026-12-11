@@ -211,6 +211,7 @@ workflow clair3 {
         CLAIR3( ref, data )
     emit : 
         clair3_ch = CLAIR3.out.clair3_ch
+        clair3_gvcf_ch = CLAIR3.out.clair3_gvcf_ch   // (sid, gvcf)
 }
 
 include { WHATSHAP_PHASE } from '../modules/whatshap/main.nf'

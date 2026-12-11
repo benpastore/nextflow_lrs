@@ -68,7 +68,8 @@ workflow modifier_analysis {
     take :
         family_json      // path to family.json
         variant_vcf      // tuple(childID, annotated master VCF: ORIGIN + ANN + AF)
-        ibd_segments     // cohort.sib_ibd_segments.tsv (hapibd_segments.py)
+        ibd_segments     // cohort.sib_ibd_segments.tsv (sib_sharing.py), or NO_FILE
+        primary_variants // chrom pos ref alt of the primary disease variant(s), or NO_FILE
         gtf              // gene model on the reference (protein-coding = has CDS)
 
     main :
@@ -83,8 +84,11 @@ workflow modifier_analysis {
         sample_args = child_ch.map { kids -> kids.collect { sid, vcf -> "-sample_vcf ${sid}=${vcf.name}" }.join(' ') }
         vcf_files = child_ch.map { kids -> kids.collect { sid, vcf -> vcf } }
 
+        // ibd_segments: sibling sharing from the transmission HMM (SIB_SHARING);
+        // corrects the severe sib's status by inherited copy + INFO/IBD*.
+        // NO_FILE = variant matching only, IBD fields '.'.
         MODIFIER_VARIANTS(
-            sample_args, vcf_files, family_json, ibd_segments, gtf,
+            sample_args, vcf_files, family_json, ibd_segments, primary_variants, gtf,
             file("${params.bin}/_modifier_common.py"),
             file("${params.bin}/_cnv_repeat_common.py"),
             file("${params.bin}/modifier_variants.py")
@@ -98,6 +102,7 @@ workflow modifier_analysis {
 
     emit :
         passing_genes_ch        = GENE_RECURRENCE.out.passing_genes_ch
+        modifier_variants_ch    = MODIFIER_VARIANTS.out.variants_ch   // every <mild>.modifier_variants.tsv.gz
         recurrence_ch           = GENE_RECURRENCE.out.recurrence_ch
         // AlphaGenome / AlphaMissense input: every mild / severe variant in the recurrent genes
         mild_candidate_vcf_ch   = GENE_RECURRENCE.out.mild_candidate_vcf_ch
@@ -140,4 +145,5 @@ workflow methylation_compare {
 
     emit :
         promoter_methylation_ch = METHYLATION_COMPARE.out.promoter_methylation_ch
+        flagged_ch              = METHYLATION_COMPARE.out.flagged_ch
 }

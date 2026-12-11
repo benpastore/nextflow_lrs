@@ -9,6 +9,8 @@ process CONSOLIDATE_VARIANTS {
     // Trio mode: father_vcf / mother_vcf (parents' Clair3) and sv_origin
     // (bin/sv_trio_origin.py) add INFO/ORIGIN -- the parental haplotype each
     // variant is on -- to every site, plus <sample>.phase_block_origin.tsv.
+    // origin_tsv (bin/transmission_hmm.py) gives small-variant ORIGIN first;
+    // sites it doesn't list fall back to the parents' VCFs + phase blocks.
     // Without parents they are NO_FILE and the master VCF has no ORIGIN.
     //
     // Alignment-based callers only: the phased small-variant VCF and Sniffles.
@@ -19,7 +21,8 @@ process CONSOLIDATE_VARIANTS {
             val(sniffles_vcf),
             val(father_vcf),
             val(mother_vcf),
-            val(sv_origin)
+            val(sv_origin),
+            val(origin_tsv)      // transmission_hmm.py <child>.origin.tsv.gz, or NO_FILE
         path(script)
 
     output:
@@ -28,7 +31,9 @@ process CONSOLIDATE_VARIANTS {
 
     script:
     def trio = file(father_vcf.toString()).name != 'NO_FILE' && file(mother_vcf.toString()).name != 'NO_FILE'
-    def trio_args = trio ? "--father-vcf ${father_vcf} --mother-vcf ${mother_vcf} --sv-origin ${sv_origin} --block-output ${sampleID}.phase_block_origin.tsv" : ""
+    def has_origin = file(origin_tsv.toString()).name != 'NO_FILE'
+    def trio_args = trio ? "--father-vcf ${father_vcf} --mother-vcf ${mother_vcf} --sv-origin ${sv_origin} --block-output ${sampleID}.phase_block_origin.tsv" +
+                           (has_origin ? " --origin-tsv ${origin_tsv}" : "") : ""
     """
     #!/bin/bash
     set -euo pipefail

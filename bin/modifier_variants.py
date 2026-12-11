@@ -44,6 +44,22 @@ Gene-level rules (per gene, for the mild child):
                 severe child carries with the same zygosity; both flanking
                 protein-coding genes pass.
 
+Haplotype sharing (when -ibd_segments is given, from sib_sharing.py): before
+the rules, each severe sib's genotype at a mild variant is corrected by
+which parental copies the two sibs inherited (haplotype_status): a severe
+sib that shares the copy carrying the mild child's variant is taken to
+carry it even if it wasn't called there (a missed call), and one sharing
+both copies at a mild homozygous variant is taken to be homozygous. So
+"absent from the severe sib" no longer rests on a missing call alone, and a
+compound het passes only if the severe sib lacks at least one of the two
+hit copies. MOD_SEVERE_BASIS / severe_basis_<sib> record what each status
+rests on. A copy NOT shared never overrides a called variant (a parent
+homozygous for it puts it on both copies).
+
+Primary disease variant (-primary_variants, optional): each candidate gets
+cis / trans relative to the mild child's primary variant on the same
+chromosome (MOD_PRIMARY_PHASE / primary_phase), from INFO/ORIGIN.
+
 Every output variant gets, per mild x severe pair, the hap-ibd sharing state
 at its position (cohort.sib_ibd_segments.tsv): IBD (IBD0/1/2), IBD_PAT and
 IBD_MAT (shared / not_shared); '.' where the pair wasn't scanned (e.g. chrX).
@@ -414,6 +430,70 @@ def load_ibd(path, mild, severe):
     return idx
 
 
+def haplotype_status(r, st, ibd_idx, severe, counts):
+    """The severe sibs' status at one mild variant, corrected by which
+    parental copies they inherited (sib_sharing.py segments).
+
+    A copy the severe sib SHARES with the mild child carries the same
+    variants, so a missing call there is a missed call:
+      mild het on the paternal (maternal) copy, severe shares that copy,
+          severe called absent                       -> het  (hap_shared)
+      mild homozygous, severe shares both copies (IBD2),
+          severe not called homozygous               -> homo (hap_shared)
+    A copy the severe sib does NOT share confirms a call of absent
+    (hap_not_shared) but never overrides a call of present: a parent
+    homozygous for the variant puts it on both of their copies.
+    Returns ({severe: zygosity}, {severe: basis}), basis one of
+    hap_shared / hap_not_shared / call (no sharing information here)."""
+    out, basis = dict(st), {}
+    for s in severe:
+        basis[s] = "call"
+        _, pat, mat = ibd_at(ibd_idx[s], r.chrom, r.pos)
+        if r.zyg == "het" and r.origin in ("paternal", "maternal"):
+            side = pat if r.origin == "paternal" else mat
+            if side == "shared":
+                basis[s] = "hap_shared"
+                if st[s] == "absent":
+                    out[s] = "het"
+            elif side == "not_shared":
+                basis[s] = "hap_not_shared"
+        elif r.zyg == "homo" and pat == "shared" and mat == "shared":
+            basis[s] = "hap_shared"
+            out[s] = "homo"
+        if out[s] != st[s]:
+            counts[f"severe_{st[s]}_to_{out[s]}_by_haplotype"] += 1
+    return out, basis
+
+
+def load_primary(path):
+    """-primary_variants: chrom pos ref alt per line (header / # lines ignored)."""
+    keys = set()
+    if not present(path):
+        return keys
+    with open(path) as f:
+        for line in f:
+            x = line.split()
+            if len(x) >= 4 and not line.startswith("#") and x[1].isdigit():
+                keys.add((x[0], int(x[1]), x[2], x[3]))
+    log(f"{len(keys)} primary disease variant(s) from {path}")
+    return keys
+
+
+def primary_phase(r, primaries):
+    """cis / trans of a mild variant relative to the mild child's primary
+    disease variant(s) on the same chromosome, from INFO/ORIGIN. '.' when
+    there's no primary on this chromosome or an origin is unknown."""
+    out = []
+    for p in primaries:
+        if p.chrom != r.chrom or small_key(p) == small_key(r):
+            continue
+        if p.origin == "both":
+            out.append("primary_homozygous")
+        elif r.origin in ("paternal", "maternal") and p.origin in ("paternal", "maternal"):
+            out.append("cis" if r.origin == p.origin else "trans")
+    return ",".join(sorted(set(out))) or "."
+
+
 def ibd_at(idx, chrom, pos):
     entry = idx.get(chrom)
     if entry:
@@ -503,7 +583,11 @@ def main():
     p.add_argument("-ibd_segments", default="", help="hapibd_segments.py cohort.sib_ibd_segments.tsv (or NO_FILE)")
     p.add_argument("-gtf", required=True, help="gene model (protein-coding = transcripts with a CDS)")
     p.add_argument("-sv_match_dist", type=int, default=500)
+    p.add_argument("-primary_variants", default="",
+                   help="chrom pos ref alt of the primary disease variant(s) (or NO_FILE): candidates "
+                        "get cis / trans relative to the mild child's primary on the same chromosome")
     args = p.parse_args()
+    args.primary_keys = load_primary(args.primary_variants)
 
     with open(args.family_json) as f:
         fam = json.load(f)
@@ -569,9 +653,14 @@ def run_mild(args, family, m, vcfs, severe, sev_idx, conc_idx, coding_genes, fla
     var_genes = defaultdict(lambda: defaultdict(set))   # idx -> gene -> {reason}
     var_flank = {}                    # idx -> (left, right)
     hom_genes = set()
+    sev_basis = {}                    # idx -> {severe: hap_shared / hap_not_shared / call}
+    primaries = []                    # the mild child's primary disease variant(s)
     for r, _ in iter_records(vcfs[m], coding_genes):
         counts["mild_called_records"] += 1
+        if small_key(r) in args.primary_keys:
+            primaries.append(r)
         st = {s: sev_idx[s].find(r, "absent") for s in severe}
+        st, basis = haplotype_status(r, st, ibd_idx, severe, counts)
         conc = conc_idx.find(r) if conc_idx is not None else frozenset()
         if r.genic:
             counts["genic_records"] += 1
@@ -608,9 +697,15 @@ def run_mild(args, family, m, vcfs, severe, sev_idx, conc_idx, coding_genes, fla
                     var_genes[r.idx][side[0]].add("regulatory")
         kept[r.idx] = r
         sev_status[r.idx] = st
+        sev_basis[r.idx] = basis
         in_conc[r.idx] = bool(conc)
     log(f"{m}: {counts['mild_called_records']:,} called records "
         f"({counts['genic_records']:,} genic, {counts['regulatory_records']:,} regulatory)")
+    log(f"{m}: severe status corrected by haplotype sharing: " + (", ".join(
+        f"{k}={v:,}" for k, v in sorted(counts.items()) if k.endswith("_by_haplotype")) or "none"))
+    if args.primary_keys:
+        log(f"{m}: primary variant(s) carried: " + (", ".join(
+            f"{p.chrom}:{p.pos}:{p.ref}>{p.alt} ({p.origin})" for p in primaries) or "none"))
 
     # absent from every severe sib AND every concordant severe child
     novel = {idx: all(z == "absent" for z in st.values()) and not in_conc[idx] for idx, st in sev_status.items()}
@@ -660,15 +755,23 @@ def run_mild(args, family, m, vcfs, severe, sev_idx, conc_idx, coding_genes, fla
              ("MOD_HAP", "1", "Compound-het copy: paternal / maternal (INFO/ORIGIN) or <caller>_PS<block>_hap1/2"),
              ("MOD_FLANK_LEFT", "1", "Regulatory: nearest protein-coding gene on the left, gene:distance_bp"),
              ("MOD_FLANK_RIGHT", "1", "Regulatory: nearest protein-coding gene on the right, gene:distance_bp"),
-             ("MOD_SEVERE_GT", ".", "Severe sib genotype at this variant, sample:homo/het/absent")]
+             ("MOD_SEVERE_GT", ".", "Severe sib genotype at this variant, sample:homo/het/absent "
+                                    "(corrected by haplotype sharing, see MOD_SEVERE_BASIS)"),
+             ("MOD_SEVERE_BASIS", ".", "What the severe sib genotype rests on, sample:basis -- hap_shared "
+                                       "(sib inherited the same parental copy), hap_not_shared (a different "
+                                       "copy; confirms absent), call (genotype call only)"),
+             ("MOD_PRIMARY_PHASE", "1", "cis / trans relative to the mild child's primary disease variant "
+                                        "on this chromosome (-primary_variants)")]
     extra += ibd_info_defs(severe, ibd_keys)
     chrom_line = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(callers) + "\n"
     sev_cols = "\t".join(f"severe_{s}" for s in severe)
     ibd_cols = "\t".join(f"IBD_{s}\tIBD_PAT_{s}\tIBD_MAT_{s}" for s in severe)
+    basis_cols = "\t".join(f"severe_basis_{s}" for s in severe)
     with gzip.open(f"{m}.modifier_variants.tsv.gz", "wt", compresslevel=4) as tsv, \
             open(f"{m}.mild.vcf", "w") as vcf:
         tsv.write("family\tmild\tgene\treason\tchrom\tpos\tid\tref\talt\tsvtype\tend\tzygosity\torigin\t"
-                  f"haplotype\tgnomAD_AF_NFE\tKG_AF_EUR\tflank_left\tflank_right\t{sev_cols}\t{ibd_cols}\n")
+                  f"haplotype\tgnomAD_AF_NFE\tKG_AF_EUR\tflank_left\tflank_right\t{sev_cols}\t{ibd_cols}\t"
+                  f"{basis_cols}\tprimary_phase\n")
         vcf.write(vcf_header(header, extra, chrom_line))
         for r, line in iter_records(vcfs[m], coding_genes):
             in_genes = r.genic & passing
@@ -686,11 +789,16 @@ def run_mild(args, family, m, vcfs, severe, sev_idx, conc_idx, coding_genes, fla
             left, right = var_flank.get(r.idx, (None, None))
             hap = var_hap.get(r.idx, ".")
             ibd = [ibd_at(ibd_idx[s], r.chrom, r.pos) for s in severe]
+            basis = sev_basis[r.idx]
+            phase = primary_phase(r, primaries)
             fields = [f"MOD_GENE={','.join(sorted(genes))}",
                       "MOD_REASON=" + ",".join(f"{g}:{x}" for g in sorted(genes) for x in sorted(genes[g])),
-                      "MOD_SEVERE_GT=" + ",".join(f"{s}:{st[s]}" for s in severe)]
+                      "MOD_SEVERE_GT=" + ",".join(f"{s}:{st[s]}" for s in severe),
+                      "MOD_SEVERE_BASIS=" + ",".join(f"{s}:{basis[s]}" for s in severe)]
             if hap != ".":
                 fields.append(f"MOD_HAP={hap}")
+            if phase != ".":
+                fields.append(f"MOD_PRIMARY_PHASE={phase}")
             if r.idx in var_flank:
                 fields += [f"MOD_FLANK_LEFT={fmt_flank(left)}", f"MOD_FLANK_RIGHT={fmt_flank(right)}"]
             fields += ibd_info(r, severe, ibd_idx, ibd_keys)
@@ -698,7 +806,7 @@ def run_mild(args, family, m, vcfs, severe, sev_idx, conc_idx, coding_genes, fla
             counts["mild_vcf_records"] += 1
             common = [r.chrom, str(r.pos), r.vid, r.ref, r.alt, r.svtype or ".", str(r.end), r.zyg, r.origin, hap,
                       r.gnomad, r.kg, fmt_flank(left), fmt_flank(right)] + [st[s] for s in severe] + \
-                     [v for t in ibd for v in t]
+                     [v for t in ibd for v in t] + [basis[s] for s in severe] + [phase]
             for g in sorted(genes):
                 for reason in sorted(genes[g]):
                     tsv.write("\t".join([family, m, g, reason] + common) + "\n")
