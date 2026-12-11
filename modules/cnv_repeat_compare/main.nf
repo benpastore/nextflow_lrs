@@ -1,13 +1,4 @@
-// Mild-vs-severe sibling comparisons of copy-number variants (Spectre) and
-// repeat expansions (Straglr), cohort-wide, using family.json's mild/severe
-// groupings (see load_family_groups in
-// bin/_modifier_common.py). Gene association comes from the same GTF
-// snpEff is built from (params.cnv_repeat_gtf, default params.snpeff_gtf).
-//   CNV_COMPARE     bin/cnv_compare.py    -> 10_modifier_analysis/cnv
-//   REPEAT_COMPARE  bin/repeat_compare.py -> 10_modifier_analysis/repeat_expansion
-// Single process each for the whole cohort (the comparison is inherently
-// cross-sample); every sample's caller output is staged next to a
-// sampleID<TAB>filename manifest.
+// Mild vs severe CNV (Spectre) and repeat expansion (Straglr) comparisons, one cohort task each
 
 process CNV_COMPARE {
 

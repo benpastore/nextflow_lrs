@@ -1,15 +1,4 @@
-// Mild vs severe sibling haplotype sharing with hap-ibd, then the mild
-// child's variants on copies the severe sibling didn't inherit
-// (trio/quad families only).
-//
-//   ORIENT_PHASE             per family: WhatsHap family VCF -> children only,
-//                            phase oriented paternal|maternal chromosome-wide
-//                            (bin/orient_family_phase.py)
-//   HAP_IBD                  per family: hap-ibd on that VCF (uniform 1 cM/Mb map)
-//   IBD_SEGMENTS             cohort: hap-ibd segments -> per pair, per parent,
-//                            shared / not_shared + IBD0/1/2 (bin/hapibd_segments.py)
-//   MILD_HAPLOTYPE_VARIANTS  cohort: mild variants on a not_shared copy
-//                            (bin/mild_haplotype_variants.py)
+// Mild vs severe sibling haplotype sharing with hap-ibd (trio families only)
 
 process ORIENT_PHASE {
 
@@ -51,11 +40,7 @@ process HAP_IBD {
     label 'hapibd'
     publishDir "${params.results}/07_haplotypes/hapibd", mode: params.publish_mode
 
-    // hap-ibd (Zhou, Browning & Browning 2020) needs a genetic map in PLINK
-    // format on the VCF's coordinates. A uniform 1 cM/Mb map is generated
-    // from the reference .fai: sibling IBD segments are tens of Mb, so local
-    // recombination-rate detail barely matters. min-mac 1: a variant only one
-    // child carries is still evidence their haplotypes differ there.
+    // uniform 1 cM/Mb genetic map from the .fai; min-mac 1
     input:
         tuple val(family), path(oriented_vcf)
         tuple val(ref), val(ref_fai)

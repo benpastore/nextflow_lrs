@@ -146,10 +146,7 @@ process SAMTOOLS_CONVERT_BAM_TO_FASTQ {
 
     set -euo pipefail
     name=\$(basename ${unal_bam} .bam)
-    # -T MM,ML,MN carries dorado's methylation-call tags through as fastq
-    # comments; minimap2 -y (see MINIMAP2_ALIGN) then copies them back onto
-    # the aligned reads. Without this here, they're gone before minimap2
-    # ever sees the reads, regardless of that flag.
+    # -T keeps MM/ML methylation tags as fastq comments (for minimap2 -y)
     samtools fastq -@ ${task.cpus} -T MM,ML,MN ${unal_bam} | gzip > \$name.fastq.gz
 
     """
@@ -175,9 +172,7 @@ process SAMTOOLS_FASTQ_TO_BAM {
 
     name=\$(basename ${fastq} .fastq.gz)
 
-    # reuse the real @RG line (incl. basecall_model=... that dorado polish needs to
-    # auto-resolve its model) from the original bam -- samtools import alone can only
-    # synthesize a bare ID/SM line, which loses that field entirely
+    # reuse the original @RG (dorado polish needs basecall_model)
     rg_line=\$(samtools view -H ${orig_bam} | awk -F'\\t' '\$1=="@RG"' | head -n1)
     if [ -z "\$rg_line" ]; then
         rg_line=\$(printf '@RG\\tID:%s\\tSM:%s' "${sampleID}" "${sampleID}")

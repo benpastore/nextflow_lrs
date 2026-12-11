@@ -39,20 +39,12 @@ process SPECTRE {
         --threads ${task.cpus} \
         ${params.spectre_args ?: ''}
 
-    # spectre names outputs after --sample-id, but doesn't guarantee the
-    # extension/compression state (may emit .vcf or .vcf.gz, plain .bed,
-    # and may or may not index) -- find whatever it actually wrote and
-    # normalize to *.spectre.vcf.gz(+.tbi)/*.spectre.bed.gz(+.tbi)/*.spectre.spc
-    # rather than assuming a fixed shape.
-    # strip the "./" find prefixes off -- otherwise "./foo" vs "foo" never
-    # compares equal below, and mv refuses a same-file no-op rename (exit 1)
+    # normalize whatever spectre wrote to *.spectre.{vcf.gz,bed.gz,spc}
     SPECTRE_VCF=\$(find . -maxdepth 1 \\( -name "*.vcf" -o -name "*.vcf.gz" \\) | head -n 1)
     SPECTRE_VCF=\${SPECTRE_VCF#./}
     SPECTRE_BED=\$(find . -maxdepth 1 \\( -name "*.bed" -o -name "*.bed.gz" \\) -not -name "*mosdepth*" | head -n 1)
     SPECTRE_BED=\${SPECTRE_BED#./}
-    # not all spectre versions emit a .spc (it's not documented/guaranteed
-    # output) -- search recursively in case it's nested under a subdir
-    # spectre created, but don't treat a genuine absence as an error.
+    # .spc is optional
     SPECTRE_SPC=\$(find . -name "*.spc" | head -n 1)
     SPECTRE_SPC=\${SPECTRE_SPC#./}
 

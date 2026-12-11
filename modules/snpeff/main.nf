@@ -3,9 +3,7 @@ process SNPEFF_BUILD {
     tag "${params.snpeff_db}"
     label 'snpeff'
 
-    // published under params.snpeff_data_dir so the next run finds
-    // snpEffectPredictor.bin already there and skips rebuilding (see
-    // the snpeff_db_exists check in the snpeff subworkflow, subworkflows/ont.nf)
+    // published so later runs skip the build
     publishDir "${params.snpeff_data_dir}", mode: params.publish_mode
 
     input:
@@ -51,20 +49,8 @@ process SNPEFF {
         tuple val(sampleID), path("${sampleID}.snpeff.csv"), path("${sampleID}.snpeff.html"), optional: true, emit: snpeff_stats_ch
 
     script:
-    // snpEff has no working -t/multi-threading CLI flag (the underlying
-    // parallel-stream code exists in SnpEffCmdEff.java but the "-t" case
-    // that would enable it is commented out upstream -- true as of the
-    // current pcingola/SnpEff master, not just this container's version).
-    // csvStats/htmlStats need one coherent pass over the whole VCF, so
-    // when stats are requested run the classic single-process path;
-    // otherwise get real parallelism by splitting the VCF by chromosome
-    // and running one snpEff per chromosome concurrently (bounded to
-    // task.cpus), then concatenating -- each chromosome's variants are
-    // annotated independently, so this changes nothing about the
-    // annotation itself. Each worker still reloads the full genome model
-    // regardless of how small its chromosome's slice is, so the per-worker
-    // heap (snpeff_scatter_java_mem) is kept modest and the "snpeff" label's
-    // --mem is sized for task.cpus concurrent DB loads, not the DB loaded once.
+    // snpEff has no working -t: with stats, one pass; otherwise one snpEff per chromosome
+    // in parallel (each loads the full DB, so keep snpeff_scatter_java_mem modest).
     if (params.snpeff_stats)
         """
         #!/bin/bash
@@ -87,9 +73,7 @@ process SNPEFF {
 
         grep '^#' ${vcf} > header.vcf
 
-        # single pass: bucket variant lines by chromosome, recording each
-        # chromosome's first-appearance order so the concatenated output
-        # doesn't need a separate re-sort step
+        # bucket by chromosome, keeping first-appearance order
         awk '!/^#/ { if (!seen[\$1]++) print \$1 >> "chroms.txt"; print >> (\$1 ".body.vcf") }' ${vcf}
 
         > jobs.sh

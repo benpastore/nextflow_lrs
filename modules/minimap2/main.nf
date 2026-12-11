@@ -1,36 +1,3 @@
-/*
-process MINIMAP2_INDEX { 
-
-    label 'minimap2'
-
-    publishDir "${index_dir}", mode : 'copy'
-
-    input : 
-        val genome 
-        val index_dir
-        val index_path
-    
-    output : 
-        path("*mmi"), emit : minimap_index
-        val(index_path), emit : index_ch
-
-
-    script : 
-    """
-    #!/bin/bash
-
-    genome_name=\$(basename "${genome}")
-    genome_name=\${genome_name%.fa}
-    genome_name=\${genome_name%.fna}
-    cp ${genome} \${genome_name}
-
-    minimap2 \\
-        -d \${genome_name}.mmi \\
-        \${genome_name}
-
-    """
-}
-*/
 
 process MINIMAP2_INDEX { 
     label 'minimap2'
@@ -77,16 +44,7 @@ process MINIMAP2_ALIGN {
 
     name=\$(basename ${fastq} .fastq.gz)
 
-    # No -y here: this only ever runs on herro-corrected reads (see
-    # main.nf, ont_ch_corrected), whose FASTA headers carry a literal
-    # "None" comment (herro's own writer, not a real MM/ML tag) rather
-    # than the methylation tags -y expects -- copying it into the SAM aux
-    # field produces unparseable output ("Incomplete aux field"). herro
-    # also rewrites/consensus-corrects the sequence, so original per-base
-    # modification calls wouldn't have valid coordinates on it anyway.
-    # Piped straight into sort rather than written to an intermediate SAM
-    # file -- with --MD on a full WGS alignment the uncompressed SAM can run
-    # to 100s of GB, and a full/quota-exceeded disk truncates it silently.
+    # no -y: HERRO reads carry no real MM/ML tags. Piped to sort to avoid a huge SAM.
     minimap2 \\
         -t ${task.cpus} \\
         -x map-ont \\
@@ -127,12 +85,7 @@ process MINIMAP2_ALIGN_METHYLATION {
 
     name=\$(basename ${fastq} .fastq.gz)
 
-    # Same as MINIMAP2_ALIGN but on the RAW (pre-herro) reads, which is
-    # the only place real MM/ML methylation tags survive -- -y copies them
-    # (carried as fastq comments by SAMTOOLS_CONVERT_BAM_TO_FASTQ's -T
-    # flag) onto the aligned reads. This bam has no HP (haplotype) tags of
-    # its own; see TRANSFER_HP_TAGS, which projects them over from the
-    # herro-corrected/phased bam before modkit runs.
+    # raw reads: -y keeps MM/ML methylation tags (no HP tags; see TRANSFER_HP_TAGS)
     minimap2 \\
         -t ${task.cpus} \\
         -x map-ont \\

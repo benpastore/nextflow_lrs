@@ -5,21 +5,8 @@ include { minimap2 } from './ont.nf'
 include { clair3 } from './ont.nf'
 include { sniffles } from './ont.nf'
 
-// Trio-aware haplotype-family analysis. Parents have no Illumina data --
-// they're sequenced on ONT the same as children, just listed as ordinary
-// rows in the same design.csv/pod5_design. Since they're never meant to be
-// run through the pipeline as full samples (no assembly, SV calling,
-// phasing, paraphase, or modkit), this subworkflow splits them out of the
-// shared ont_ch as soon as they're identifiable (family_json), gives them
-// just enough processing to be useful for trio analysis --
-//   - yak k-mer database (straight from their own ONT reads) for hifiasm
-//     trio-binning
-//   - minimap2 + clair3 genotype-only VCF (the pipeline's own ONT
-//     small-variant caller, reused as-is) for WhatsHap pedigree phasing
-//   - sniffles SV calls on the same alignment, for the child SVs' parent
-//     of origin (SV_TRIO_ORIGIN, bin/sv_trio_origin.py)
-// -- and hands back non_parent_ont_ch for main.nf to use in place of the
-// full ont_ch for every other section of the pipeline.
+// Split parents out of ont_ch. Parents get only: yak dbs (trio-binning),
+// minimap2 + Clair3 (pedigree phasing), Sniffles (SV origin).
 workflow trio_family {
 
     take:
@@ -38,33 +25,20 @@ workflow trio_family {
         parent_ont_ch = ont_ch.filter { sampleID, bam, fastq -> sampleID in parent_ids }
         non_parent_ont_ch = ont_ch.filter { sampleID, bam, fastq -> !(sampleID in parent_ids) }
 
-        // paternal/maternal k-mer databases, for hifiasm trio-binning
+        // yak k-mer dbs for hifiasm trio-binning
         YAK_COUNT( parent_ont_ch.map { sampleID, bam, fastq -> tuple(sampleID, [fastq]) } )
         yak_ch = YAK_COUNT.out.yak_ch
 
-        // genotype-only VCF, for whatshap pedigree phasing -- same
-        // minimap2/clair3 the rest of the pipeline uses, just run on
-        // parents only and not carried any further (no sniffles/longphase/
-        // straglr/spectre/paraphase/modkit for parents)
+        // genotype VCF for whatshap pedigree phasing
         minimap2( reference_index, parent_ont_ch.map { sampleID, bam, fastq -> tuple(sampleID, fastq) } )
         clair3( samtools_fai_index, minimap2.out.bams )
         parent_vcf_ch = clair3.out.clair3_ch.map { sampleID, vcf, tbi -> tuple(sampleID, vcf) }
 
-        // parents' own SV calls (same Sniffles module as the children; the
-        // parental BAM isn't haplotagged, so their PHASE fields are just
-        // empty) -- published to 06_variants/sniffles next to the children's
+        // parental SVs for SV_TRIO_ORIGIN
         sniffles( minimap2.out.bams )
         parent_sv_ch = sniffles.out.sniffles_ch.map { sampleID, vcf, tbi -> tuple(sampleID, vcf) }
 
-        // resolve full trios against yak/parent-vcf by collecting each into a
-        // plain map and looking children up against it, rather than
-        // Channel.join() -- join() consumes each channel item once, so it
-        // silently drops any child past the first one that shares a parent
-        // (e.g. two children of the same father/mother both keying on that
-        // father: only the first join match gets paired, the second child
-        // just vanishes from the channel with no error). Parent counts are
-        // always small, so collecting to a map is cheap and correct for
-        // however many children reference the same parent.
+        // look children up in a map, not join(): join() drops later children sharing a parent
         yak_map_ch = yak_ch
             .toList()
             .map { list -> list.collectEntries { sampleID, yak -> [(sampleID): yak] } }

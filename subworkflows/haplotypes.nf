@@ -55,12 +55,7 @@ workflow mild_haplotype_variants {
         genes_ch    = MILD_HAPLOTYPE_VARIANTS.out.genes_ch
 }
 
-// Variant-based modifier search (one cohort task): per discordant family, the
-// mild child's passing genes (homozygous / compound_het / regulatory) vs its
-// severe sib(s), concordant severe children as extra exclusion controls, then the
-// cohort count of mild children per gene; for the recurrent genes every mild
-// and severe variant in the gene goes to AlphaGenome / AlphaMissense as two
-// deduplicated VCFs. See modules/modifier/main.nf.
+// Variant-based modifier search: mild vs severe per family, then recurrence across mild children
 include { MODIFIER_VARIANTS; GENE_RECURRENCE } from '../modules/modifier/main.nf'
 
 workflow modifier_analysis {
@@ -73,10 +68,7 @@ workflow modifier_analysis {
         gtf              // gene model on the reference (protein-coding = has CDS)
 
     main :
-        // one task for the cohort: every mild / severe child goes in;
-        // modifier_variants.py groups them into families (father + mother),
-        // runs the rules per discordant family and uses the severe children
-        // of concordant (severe-only) families as extra exclusion controls
+        // one cohort task; severe children of concordant families are extra controls
         def fam = new groovy.json.JsonSlurper().parseText(family_json.text)
         child_ch = variant_vcf
             .filter { sid, vcf -> fam[sid] && fam[sid].phenotype in ['mild', 'severe'] }
@@ -84,9 +76,7 @@ workflow modifier_analysis {
         sample_args = child_ch.map { kids -> kids.collect { sid, vcf -> "-sample_vcf ${sid}=${vcf.name}" }.join(' ') }
         vcf_files = child_ch.map { kids -> kids.collect { sid, vcf -> vcf } }
 
-        // ibd_segments: sibling sharing from the transmission HMM (SIB_SHARING);
-        // corrects the severe sib's status by inherited copy + INFO/IBD*.
-        // NO_FILE = variant matching only, IBD fields '.'.
+        // NO_FILE = variant matching only
         MODIFIER_VARIANTS(
             sample_args, vcf_files, family_json, ibd_segments, primary_variants, gtf,
             file("${params.bin}/_modifier_common.py"),
@@ -109,8 +99,7 @@ workflow modifier_analysis {
         severe_candidate_vcf_ch = GENE_RECURRENCE.out.severe_candidate_vcf_ch
 }
 
-// Mild vs severe promoter methylation per parental haplotype. See
-// modules/methylation_compare/main.nf.
+// Mild vs severe promoter methylation per parental haplotype
 include { METHYLATION_COMPARE } from '../modules/methylation_compare/main.nf'
 
 workflow methylation_compare {

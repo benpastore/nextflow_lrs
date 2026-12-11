@@ -1,11 +1,4 @@
-// Transmission inference + parent of origin (bin/transmission_hmm.py), per
-// family, on the WhatsHap pedigree-phased family VCF:
-//   - HMM per child x parent: which of the parent's two phased haplotypes
-//     the child inherited along each chromosome (segments; a switch inside
-//     a parent phase block = crossover)
-//   - per child: every ALT site labelled paternal / maternal / both /
-//     unknown (mendelian, homozygous, or transmission), read by
-//     CONSOLIDATE_VARIANTS into INFO/ORIGIN
+// Transmission HMM per family: inherited parental haplotype per child + parent of origin per ALT site
 
 process TRANSMISSION_HMM {
 
@@ -49,11 +42,7 @@ process TRANSMISSION_HMM {
     """
 }
 
-// Mild vs severe haplotype sharing from the transmission segments (all
-// families at once; bin/sib_sharing.py): per discordant pair and parent,
-// same / different parental copy -- in hap-ibd's old formats, read by
-// modifier_variants.py (INFO/IBD*, severe-status correction) and
-// methylation_compare.py -- plus the discordant-sib linkage scan.
+// Sibling sharing (same / different parental copy) + discordant-sib linkage scan
 
 process SIB_SHARING {
 

@@ -6,15 +6,7 @@ process CONSOLIDATE_VARIANTS {
 
     publishDir "${params.results}/06_variants/consolidated", mode: params.publish_mode
 
-    // Trio mode: father_vcf / mother_vcf (parents' Clair3) and sv_origin
-    // (bin/sv_trio_origin.py) add INFO/ORIGIN -- the parental haplotype each
-    // variant is on -- to every site, plus <sample>.phase_block_origin.tsv.
-    // origin_tsv (bin/transmission_hmm.py) gives small-variant ORIGIN first;
-    // sites it doesn't list fall back to the parents' VCFs + phase blocks.
-    // Without parents they are NO_FILE and the master VCF has no ORIGIN.
-    //
-    // Alignment-based callers only: the phased small-variant VCF and Sniffles.
-    // Assembly-based calls (dipcall / hapdiff) are not merged in.
+    // With parents: adds INFO/ORIGIN (transmission HMM first, then parental VCFs). Alignment calls only.
     input:
         tuple val(sampleID),
             val(clair3_longphase_vcf),
@@ -38,9 +30,7 @@ process CONSOLIDATE_VARIANTS {
     #!/bin/bash
     set -euo pipefail
 
-    # conda's own activate.d hooks for this env (specifically
-    # binutils_linux-64's, which references \$ADDR2LINE with no default)
-    # aren't written to survive `set -u` -- drop it just for activation.
+    # conda activate hooks break under set -u
     set +u
     source activate rnaseq
     set -u

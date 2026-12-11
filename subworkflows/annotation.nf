@@ -1,12 +1,7 @@
 nextflow.enable.dsl=2
 
-// allele_frequency: population AF into every child's snpEff VCF.
-//
-// modifier_annotation: AlphaGenome + AlphaMissense over every mild and
-// severe variant in the recurrent modifier genes (bin/gene_recurrence.py's
-// candidate_variants.{mild,severe}.chm13.vcf), each side scored by its own
-// chain and published under .../variants/<tool>/<side>. INFO/MILD_SAMPLES,
-// SEVERE_SAMPLES and CARRIERS are carried into every output row.
+// allele_frequency: population AF into each child's snpEff VCF
+// modifier_annotation: AlphaGenome + AlphaMissense on recurrent-gene variants
 
 include { INDEX_REFERENCE as INDEX_HG38_REFERENCE } from '../modules/samtools/main.nf'
 include { alphagenome as alphagenome_mild; alphagenome as alphagenome_severe;
@@ -25,8 +20,7 @@ workflow modifier_annotation {
         alphagenome_api_ch = Channel.empty()
         alphamissense_ch = Channel.empty()
 
-        // AlphaGenome / AlphaMissense are hg38 tools: lift CHM13 candidates
-        // over (genome_version T2T) or use params.genome as-is (HG38)
+        // hg38 tools: lift CHM13 candidates over unless genome_version is HG38
         if (!(params.genome_version in ['T2T', 'HG38'])) {
             exit 1, "params.genome_version must be 'T2T' or 'HG38' (got: ${params.genome_version})"
         }
@@ -59,8 +53,6 @@ workflow modifier_annotation {
         alphamissense_ch   = alphamissense_ch
 }
 
-// Population AF written into every child's snpEff VCF once, right after
-// snpEff (see modules/af_annotate/main.nf).
 
 workflow allele_frequency {
 

@@ -107,40 +107,6 @@ workflow hapdiff {
 include { MINIMAP2_INDEX } from '../modules/minimap2/main.nf'
 include { MINIMAP2_ALIGN } from '../modules/minimap2/main.nf'
 
-/*
-workflow minimap2_index { 
-
-    take : 
-        data
-        index_dir
-    
-    main : 
-
-        genome_fasta = file("${data}")
-        genome_name = "${genome_fasta.baseName}"
-        index_dir = "${index_dir}/minimap2"
-        index_path = "${index_dir}/minimap2/${genome_name}.mmi"
-
-        index_exists = file(index_path).exists()
-
-        if ( index_exists == false || params.force_build_mmi){
-            build = true
-        } else {
-            build = false
-        }
-
-        if (build == true){
-            MINIMAP2_INDEX( data, index_dir, index_path )
-            index = MINIMAP2_INDEX.out.index_ch
-        } else {
-            index = index_path 
-        }
-    
-    emit : 
-        index = index
-    
-}
-*/
 workflow minimap2_index {
 
     take:
@@ -311,8 +277,7 @@ workflow straglr {
         straglr = STRAGLR.out.straglr_ch
 }
 
-// Post-hoc HP-tag haplotype annotation for straglr/spectre (see
-// bin/annotate_haplotype.py -- neither tool has a native phasing mode).
+// HP-tag haplotype annotation for straglr / spectre
 include { HAPLOTYPE_ANNOTATE_STRAGLR ; HAPLOTYPE_ANNOTATE_SPECTRE ; INDEX_SPECTRE_HAPLOTAGGED_BED } from '../modules/haplotype_annotate/main.nf'
 
 workflow haplotype_annotate_straglr {
@@ -321,9 +286,7 @@ workflow haplotype_annotate_straglr {
         data // sampleID, tsv, bed, bam, bai
 
     main :
-        // see the same rationale comment in the consolidate_variants
-        // subworkflow above -- explicit path input so script edits
-        // invalidate -resume's cache.
+        // script as path input so edits invalidate -resume
         HAPLOTYPE_ANNOTATE_STRAGLR( data, file("${params.bin}/annotate_haplotype.py") )
 
     emit :
@@ -343,8 +306,7 @@ workflow haplotype_annotate_spectre {
         spectre_haplotagged_ch = INDEX_SPECTRE_HAPLOTAGGED_BED.out.spectre_haplotagged_ch
 }
 
-// Mild-vs-severe sibling comparison of Spectre CNVs and Straglr repeat
-// expansions (see modules/cnv_repeat_compare/main.nf).
+// Mild vs severe comparison of Spectre CNVs and Straglr repeats
 include { CNV_COMPARE; REPEAT_COMPARE } from '../modules/cnv_repeat_compare/main.nf'
 workflow cnv_compare {
 
@@ -417,10 +379,7 @@ workflow paraphase {
 include { TRANSFER_HP_TAGS } from '../modules/modkit/main.nf'
 workflow methylation_haplotag {
 
-    // Joins the herro-corrected/phased bam (source of HP tags) with the
-    // raw-read methylation bam (source of real MM/ML tags, from
-    // minimap2_methylation) by sampleID, then projects HP onto the raw
-    // bam -- see TRANSFER_HP_TAGS for why these are two separate bams.
+    // copy HP tags from the phased bam onto the raw-read methylation bam
     take :
         phased_data   // sampleID, phased_bam, phased_bai (e.g. longphase_sv_ch)
         raw_bam_data  // sampleID, raw_bam, raw_bai (minimap2_methylation.out.bams)
@@ -485,11 +444,7 @@ workflow consolidate_variants {
         data
 
     main :
-        // declared as an explicit path input (not just interpolated via
-        // params.bin inside the script block) so editing this script
-        // invalidates -resume's cache -- a full-path `python3 <path>`
-        // invocation, unlike a bare command name, isn't auto-tracked by
-        // Nextflow's implicit bin/ hashing.
+        // script as path input so edits invalidate -resume
         CONSOLIDATE_VARIANTS( data, file("${params.bin}/consolidate_variants.py") )
 
     emit :
@@ -505,8 +460,7 @@ workflow snpeff {
         gtf      // gene models used to build the db when one isn't already there
 
     main :
-        // skip the (slow) database build whenever a previous run already
-        // published snpEffectPredictor.bin under snpeff_data_dir/snpeff_db
+        // skip the database build if already published
         snpeff_db_exists = file("${params.snpeff_data_dir}/${params.snpeff_db}/snpEffectPredictor.bin").exists()
 
         if (snpeff_db_exists) {
@@ -528,10 +482,7 @@ workflow snpeff {
 include { KG_AF_SITES; KG_AF_MERGE } from '../modules/kg_af/main.nf'
 workflow kg_af {
 
-    // 1000 Genomes CHM13 EUR sites VCF for ANNOTATE_AF's INFO/KG_AF_EUR
-    // column: params.kg_af_vcf as-is, else the copy an earlier run's
-    // KG_AF_MERGE published, else build it from params.kg_chm13_vcfs
-    // (one KG_AF_SITES task per chromosome file)
+    // 1000 Genomes EUR AF: kg_af_vcf, else a published copy, else build from kg_chm13_vcfs
     main :
         def cached = file("${params.kg_af_dir ?: "${params.results}/00_resources/1kg_chm13"}/1kgp.chm13.EUR.sites.vcf.gz")
         if (params.kg_af_vcf) {
@@ -567,10 +518,7 @@ workflow alphagenome {
             scoring_vcf_ch = candidate_vcf
             unmapped_ch = Channel.empty()
         } else {
-            // params.chm13_to_hg38_chain is optional -- if unset, fetch
-            // UCSC's official chain automatically (see
-            // FETCH_CHM13_TO_HG38_CHAIN for the compute-node-internet
-            // caveat); if set, use that file as-is.
+            // use chm13_to_hg38_chain if set, else fetch UCSC's
             if (params.chm13_to_hg38_chain) {
                 chain_ch = Channel.fromPath(params.chm13_to_hg38_chain, checkIfExists: true)
             } else {
@@ -587,15 +535,11 @@ workflow alphagenome {
             unmapped_ch = LIFTOVER_ALPHAGENOME_VARIANTS.out.unmapped_ch
         }
 
-        // Local GPU inference and the hosted-API backup are independent --
-        // either, both, or neither (input prep + liftover alone, e.g. when
-        // only AlphaMissense needs hg38 coordinates); they share the input
-        // prep above and publish to separate dirs.
+        // local GPU and hosted API are independent
         local_scores_ch = Channel.empty()
         local_gene_scores_ch = Channel.empty()
         if (params.run_alphagenome) {
-            // one (chunk_index, n_chunks) per params.alphagenome_chunk_size
-            // candidates, each paired with the (single) input files
+            // one task per alphagenome_chunk_size candidates
             chunk_ch = candidate_vcf
                 .flatMap { vcf ->
                     def n = 0
@@ -649,9 +593,7 @@ workflow alphamissense {
         skip_liftover            // true when params.genome_version == "HG38"
 
     main :
-        // tabix-indexed AlphaMissense table: params.alphamissense_tsv itself
-        // if it already has a .tbi, else the copy an earlier run's
-        // PREPARE_ALPHAMISSENSE_INDEX published, else build that copy now
+        // tabix-indexed AlphaMissense table: as-is, a published copy, or build it
         def am_tsv = file(params.alphamissense_tsv, checkIfExists: true)
         def index_dir = params.alphamissense_index_dir ?: "${params.results}/00_resources/alphamissense"
         def am_stem = am_tsv.name.replaceAll(/\.tsv(\.gz)?$/, '')   // same name PREPARE_ALPHAMISSENSE_INDEX publishes
@@ -669,8 +611,7 @@ workflow alphamissense {
             hg38_vcf_ch = candidate_vcf
             unmap_ch = Channel.value(file("NO_FILE"))
         } else {
-            // same chain as the alphagenome workflow: params.chm13_to_hg38_chain,
-            // else the copy FETCH_CHM13_TO_HG38_CHAIN already published, else fetch
+            // chain: param, else published copy, else fetch
             def fetched_chain = file("${params.results}/00_resources/liftover/chm13v2-hg38.over.chain.gz")
             if (params.chm13_to_hg38_chain) {
                 chain_ch = Channel.value(file(params.chm13_to_hg38_chain, checkIfExists: true))

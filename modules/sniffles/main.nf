@@ -16,18 +16,8 @@ process SNIFFLES {
 
     name=\$(basename ${bam} .bam)
 
-    # Unphased: runs on the plain minimap2 BAM. The SVs are phased afterwards
-    # by LONGPHASE_SV (--sv-file), jointly with the Clair3 SNVs, so their
-    # phase blocks match the BAM/VCF everything downstream uses.
-    #
-    # bgzip/tabix aren't in this container (the biocontainers sniffles
-    # image only ships sniffles itself, no htslib CLI tools) -- compression
-    # + indexing is done by INDEX_SNIFFLES_VCF (bcftools container) instead.
-    #
-    # Sniffles 2.3.2 hangs at shutdown (multiprocessing workers never
-    # join) AFTER writing a complete VCF -- jobs sat until the 12h SLURM
-    # limit and died with exit 140. So run it in the background, wait for
-    # its "Wrote N called SVs" line, then kill it and validate the VCF.
+    # Unphased (longphase phases SVs later). Sniffles 2.3.2 hangs at exit, so run it
+    # in the background, wait for "Wrote N called SVs", then kill it. Indexed by INDEX_SNIFFLES_VCF.
     sniffles \
       --input ${bam} \
       --vcf \$name.sniffles.vcf \

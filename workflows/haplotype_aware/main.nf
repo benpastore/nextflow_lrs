@@ -1,51 +1,16 @@
 #!/usr/bin/env nextflow
 
 /*
-========================================================================================
-                         long read sequencing pipeline
-========================================================================================
-Ben Pastore
-pastore.28@osu.edu
+ Long-read sequencing pipeline -- Ben Pastore (pastore.28@osu.edu)
 
-Flow (each stage is a numbered section in the workflow below):
-  1. reads        parse design / basecall pod5 -> dorado trim -> QC -> HERRO correction
-  2. family       split parents out (family.json); parents get alignment + Clair3 + Sniffles only
-  3. alignment    minimap2 -> Clair3 + Sniffles -> longphase (SNV+SV phased together)
-                  -> per child: phased SNV VCF, phased SV VCF, haplotagged BAM
-  4. trio phasing Clair3 VCF + gVCF per member -> bcftools norm + merge (FAMILY_VCF)
-                  -> WhatsHap --ped (the child's final phased small-variant VCF)
-                  -> transmission HMM: parent of origin per small variant (TRANSMISSION_HMM);
-                  SV parent of origin (SV_TRIO_ORIGIN). Both feed INFO/ORIGIN in stage 5.
-                  Sibling sharing (SIB_SHARING): per mild / severe pair and parent, same or
-                  different parental copy, + discordant-sib linkage scan.
-  5. master VCF   consolidate (small variants + SVs, INFO/ORIGIN, PAT_HAP/MAT_HAP) -> snpEff
-                  -> population AF
-  6. modifiers    6b variants   per family, the mild child's passing genes vs the severe sib
-                                (homozygous / compound het / regulatory; the severe sib's
-                                status corrected by shared parental copies), then recurrence
-                                across mild children
-                  6c scoring    AlphaGenome / AlphaMissense on every mild and severe variant
-                                in the recurrent genes (two deduplicated VCFs)
-  7. other mild vs severe comparisons (each optional)
-                  7a methylation  modkit per haplotype -> promoter 5mC per parental copy
-                  7b repeats      Straglr (+ haplotype) -> repeat-expansion comparison
-                  7c CNV          Spectre (+ haplotype) -> copy-number comparison
-                  7d paraphase    paralog / segmental-duplication genes (per sample)
-  8. integration  every mild vs severe result per (pair, gene) + sharing (was the
-                  difference inherited?) + linkage p -> gene ranking, parent of origin
-
-  With parents:
-    FAMILY_VCF -> WHATSHAP_PHASE_FAMILY -> TRANSMISSION_HMM -> SIB_SHARING --------------+
-                        |                       | (origin per child)                       |
-                        +-> child VCFs --+      v                                          +-> MODIFIER_VARIANTS -> GENE_RECURRENCE
-    SV_TRIO_ORIGIN ----------------------+-> CONSOLIDATE (INFO/ORIGIN) -> SNPEFF -> AF ----+     -> AlphaGenome / AlphaMissense
-    SIB_SHARING -> METHYLATION_COMPARE
-    MODIFIER_VARIANTS + REPEAT/CNV/METHYLATION_COMPARE + SIB_SHARING -> MODIFIER_INTEGRATION
-  (assembly: off by default, --assemble_genome true; see subworkflows/assembly.nf)
-  Final mild vs severe outputs, <results>/10_modifier_analysis/:
-    cnv/  repeat_expansion/  methylation/  variants/
-    cohort.modifier_evidence.tsv  cohort.modifier_gene_ranking.tsv  cohort.parent_of_origin.tsv
-----------------------------------------------------------------------------------------
+ 1. reads        basecall / trim -> QC -> HERRO
+ 2. family       split parents out (alignment + Clair3 + Sniffles only)
+ 3. alignment    minimap2 -> Clair3 + Sniffles -> longphase
+ 4. trio         family VCF -> WhatsHap --ped -> transmission HMM, SV origin, sib sharing
+ 5. master VCF   consolidate -> snpEff -> population AF
+ 6. modifiers    mild vs severe variants -> recurrence -> AlphaGenome / AlphaMissense
+ 7. comparisons  methylation, repeats, CNV, paraphase
+ 8. integration  gene ranking + parent of origin (<results>/10_modifier_analysis)
 */
 
 def helpMessage() {
@@ -217,17 +182,13 @@ workflow {
     reads_ch = herro_correction.out.ont_ch
 
     ////////////////// 2. FAMILY: split parents out /////////////////////
-    // Parents only get alignment + Clair3 + Sniffles (inside trio_family);
-    // everything below runs on children only.
+    // below runs on children only
     if (run_trio) {
         trio_family( params.family_json, reads_ch, reference_index, samtools_fai_index )
         reads_ch = trio_family.out.non_parent_ont_ch
     }
 
-    ////////////////// (optional) ASSEMBLY -- off by default /////////////////////
-    // Standalone branch: dipcall / hapdiff calls are published under
-    // 04_assembly / 06_variants but are NOT merged into the alignment-based
-    // master VCF (stage 5) -- the two call sets are kept separate.
+    ////////////////// (optional) ASSEMBLY -- not merged into the master VCF /////////////////////
     if (params.assemble_genome) {
         assembly( reads_ch, run_trio ? trio_family.out.trio_assembly : Channel.empty(),
                   reference_index, samtools_fai_index )
@@ -237,11 +198,9 @@ workflow {
     minimap2( reference_index, reads_ch.map { sid, unal_bam, fastq -> tuple(sid, fastq) } )
     clair3( samtools_fai_index, minimap2.out.bams )
 
-    // SVs called unphased on the same minimap2 BAM as Clair3
     sniffles( minimap2.out.bams )
 
-    // ONE longphase run phases SNVs/indels + SVs together and haplotags the
-    // BAM; its BAM / SNV VCF / SV VCF (same phase blocks) feed everything below
+    // longphase phases SNVs + SVs together and haplotags the BAM
     longphase_sv( samtools_fai_index,
                   clair3.out.clair3_ch.join( sniffles.out.sniffles_ch ).join( minimap2.out.bams ) )
     phased_bam_ch = longphase_sv.out.longphase_sv_ch          // (sid, bam, bai)
@@ -249,35 +208,16 @@ workflow {
     phased_sv_ch  = longphase_sv.out.longphase_sv_sv_vcf_ch   // (sid, vcf, tbi) phased SVs
 
     ////////////////// 4. FAMILY PHASING + PARENT OF ORIGIN (trio families only) /////////////////////
-    // Without parents: the longphase VCFs (single-individual, read-based
-    // phase) go straight to consolidation and there is no INFO/ORIGIN.
-    // With parents, per family (father + mother + all their children):
-    //  4a FAMILY_VCF       every member's Clair3 VCF: PASS, bcftools norm
-    //                      (left-align, split multiallelics), bcftools merge;
-    //                      missing GT -> 0/0 where the member's gVCF is
-    //                      confidently hom-ref (else stays missing)
-    //  4b WHATSHAP_PHASE_FAMILY  family.ped + whatshap phase --ped with every
-    //                      member's reads -> phased family VCF + one phased
-    //                      VCF per child (replaces the longphase VCF)
-    //  4c TRANSMISSION_HMM which parental haplotype each child inherited
-    //                      along each chromosome (HMM), then every child ALT
-    //                      site labelled paternal / maternal / both / unknown
-    //  4d SV_TRIO_ORIGIN   SVs (WhatsHap can't phase them): is the SV in the
-    //                      father's / mother's Sniffles calls, + its longphase
-    //                      haplotype mapped to a parent
-    //  4e SIB_SHARING      per mild x severe pair and parent: same / different
-    //                      parental copy (feeds 6 and 7a) + linkage scan
-    // 4c + 4d become INFO/ORIGIN in consolidation (5).
+    // Without parents the longphase VCFs go straight to consolidation.
     small_vcf_ch   = phased_vcf_ch.map { sid, vcf, tbi -> tuple(sid, vcf) }   // (child, small-variant VCF)
     parent_pair_ch = Channel.empty()   // (child, [father_vcf, mother_vcf])
     sv_origin_ch   = Channel.empty()   // (child, sv_trio_origin.tsv)
     origin_ch      = Channel.empty()   // (child, origin.tsv.gz)
-    // sibling sharing (4e); NO_FILE when there are no families
     sib_ibd_ch     = Channel.value(file("NO_FILE"))   // cohort.sib_ibd_segments.tsv
     sib_parent_ch  = Channel.value(file("NO_FILE"))   // cohort.sib_parent_segments.tsv
     sib_linkage_ch = Channel.value(file("NO_FILE"))   // cohort.discordant_linkage.tsv
     if (run_trio) {
-        // families from family.json, keyed "<father>_<mother>"
+        // families keyed "<father>_<mother>"
         def fam_json = new groovy.json.JsonSlurper().parseText(file(params.family_json, checkIfExists: true).text)
         def families = [:]
         fam_json.each { child, p ->
@@ -297,8 +237,7 @@ workflow {
             .join( minimap2.out.bams.map { s, bam, bai -> tuple(s, bam) }
                    .mix( trio_family.out.parent_bam.map { s, bam, bai -> tuple(s, bam) } ) )
 
-        // (family, [samples], [vcfs], [gvcfs], [bams], father, mother, children)
-        // -- only families with both parents and >= 1 child sequenced
+        // (family, [samples], [vcfs], [gvcfs], [bams], father, mother, children); both parents + >= 1 child
         family_ch = Channel.fromList( member_rows )
             .combine( member_ch, by: 0 )
             .map { s, fid, vcf, gvcf, bam -> tuple(fid, s, vcf, gvcf, bam) }
@@ -309,12 +248,12 @@ workflow {
             .map { fid, ss, vcfs, gvcfs, bams, father, mother, kids ->
                 tuple(fid, ss, vcfs, gvcfs, bams, father, mother, kids.findAll { it in ss }) }
 
-        // 4a
+        // 4a merge member VCFs (gVCF fills hom-ref)
         FAMILY_VCF( samtools_fai_index,
                     family_ch.map { fid, ss, vcfs, gvcfs, bams, f, m, kids -> tuple(fid, ss, vcfs, gvcfs) },
                     file("${params.bin}/fill_gvcf_refcalls.py") )
 
-        // 4b
+        // 4b pedigree phasing
         WHATSHAP_PHASE_FAMILY( samtools_fai_index,
             family_ch.map { fid, ss, vcfs, gvcfs, bams, f, m, kids -> tuple(fid, f, m, kids, ss, bams) }
                 .join( FAMILY_VCF.out.family_vcf_ch ) )
@@ -322,12 +261,12 @@ workflow {
             .flatMap { vcfs, tbis ->
                 def vl = vcfs instanceof List ? vcfs : [vcfs]
                 vl.collect { v -> tuple(v.name - '.trio.whatshapphase.vcf.gz', v) } }
-        // children in a phased family use the WhatsHap VCF, others keep longphase
+        // WhatsHap VCF replaces longphase where available
         small_vcf_ch = small_vcf_ch.join( trio_small_ch, remainder: true )
             .filter { it[1] != null }
             .map { it -> tuple(it[0], it.size() > 2 && it[2] != null ? it[2] : it[1]) }
 
-        // 4c
+        // 4c parent of origin per small variant
         TRANSMISSION_HMM(
             family_ch.map { fid, ss, vcfs, gvcfs, bams, f, m, kids -> tuple(fid, f, m, kids) }
                 .join( WHATSHAP_PHASE_FAMILY.out.family_vcf_ch ),
@@ -337,8 +276,7 @@ workflow {
             .flatten()
             .map { f -> tuple(f.name - '.origin.tsv.gz', f) }
 
-        // 4e sibling sharing: per mild x severe pair and parent, same /
-        //    different parental copy, + the discordant-sib linkage scan
+        // 4e sibling sharing + linkage scan
         SIB_SHARING( file(params.family_json),
                      TRANSMISSION_HMM.out.segments_ch.map { fid, tsv -> tsv }.collect(),
                      file("${params.bin}/sib_sharing.py") )
@@ -346,7 +284,7 @@ workflow {
         sib_parent_ch  = SIB_SHARING.out.parent_segments_ch
         sib_linkage_ch = SIB_SHARING.out.linkage_ch
 
-        // 4d
+        // 4d parent of origin per SV
         SV_TRIO_ORIGIN(
             phased_sv_ch.map { sid, vcf, tbi -> tuple(sid, vcf) }
                 .join( phased_vcf_ch.map { sid, vcf, tbi -> tuple(sid, vcf) } )
@@ -359,9 +297,6 @@ workflow {
     }
 
     ////////////////// 5. MASTER VCF: CONSOLIDATE -> SNPEFF -> ALLELE FREQUENCY /////////////////////
-    // 5a consolidate: small variants (small_vcf_ch) + SVs (phased_sv_ch) ->
-    //    <child>.master.vcf, one row per site, INFO/ORIGIN with parents
-    // 5b snpEff: + INFO/ANN.  5c allele frequency: + gnomAD / 1000 Genomes AF.
     no_file = file("NO_FILE")
     consolidate_variants(
         small_vcf_ch
@@ -369,8 +304,7 @@ workflow {
             .join( parent_pair_ch, remainder: true )
             .join( sv_origin_ch, remainder: true )
             .join( origin_ch, remainder: true )
-            // remainder also emits right-only items (e.g. a family.json child
-            // with no reads) -- drop those; index rather than destructure
+            // drop right-only items (e.g. children with no reads)
             .filter { it.size() > 2 && it[1] != null && it[2] != null }
             .map { it ->
                 def parents = it.size() > 3 ? it[3] : null
@@ -396,7 +330,6 @@ workflow {
         allele_frequency( snpeff.out.snpeff_vcf_ch, kg_af_vcf_ch )
     }
 
-    // gene model for every mild vs severe comparison below
     def cmp_gtf_path = params.cnv_repeat_gtf ?: params.snpeff_gtf
 
     // inputs of the final integration (8); NO_FILE = that analysis didn't run
@@ -409,12 +342,6 @@ workflow {
     ////////////////// 6. MODIFIER ANALYSIS (trio families only) /////////////////////
     if (run_trio) {
 
-        // (hap-ibd sibling IBD, haplotype_analysis, is replaced by SIB_SHARING (4e))
-        // haplotype_analysis( file(params.family_json), WHATSHAP_PHASE_FAMILY.out.family_vcf_ch, samtools_fai_index )
-
-        // Modifier analysis: the severe sib's status at each mild variant
-        // is corrected by which parental copies the sibs share (4e);
-        // optional cis / trans to the primary disease variant
         if (params.run_modifier_analysis) {
             if (!params.run_snpeff) {
                 log.warn "--run_modifier_analysis needs snpEff annotation (--run_snpeff) -- skipping the modifier search"
@@ -429,11 +356,7 @@ workflow {
                 int_passing_ch  = modifier_analysis.out.passing_genes_ch
                 int_variants_ch = modifier_analysis.out.modifier_variants_ch
 
-                // 6c. ALPHAGENOME / ALPHAMISSENSE
-                // every mild / severe variant in the genes passing in >=
-                // modifier_min_mild mild children, one chain per side; each
-                // tool's per-variant output as is
-                // (<results>/10_modifier_analysis/variants/<tool>/{mild,severe})
+                // 6c. AlphaGenome / AlphaMissense on recurrent genes
                 if (params.run_alphagenome || params.run_alphagenome_api || params.alphamissense_tsv) {
                     modifier_annotation(
                         modifier_analysis.out.mild_candidate_vcf_ch,
@@ -446,20 +369,11 @@ workflow {
     }
 
     ////////////////// 7. OTHER MILD vs SEVERE COMPARISONS /////////////////////
-    // Each starts from the stage 3 haplotagged BAM; the per-sample calls run
-    // for every child, the mild vs severe comparison needs --family_json.
-    // Results: <results>/10_modifier_analysis/{methylation,repeat_expansion,cnv}
-
-    // 7a. METHYLATION -- modkit per haplotype on the raw (pre-HERRO) reads,
-    //     HP tags copied over from the phased BAM; then (trio families) mild
-    //     vs severe promoter 5mC, combined and per parental copy, each copy
-    //     labelled shared / not_shared from the 6a segments
+    // 7a. METHYLATION -- modkit per haplotype on raw reads
     if (params.run_methylation) {
         methylation_haplotag( phased_bam_ch, minimap2_methylation.out.bams )
         modkit( methylation_haplotag.out.haplotagged, samtools_fai_index )
 
-        // mild vs severe, per parental copy, each copy labelled shared /
-        // not_shared from the 4e sibling sharing
         if (run_trio) {
             if (!cmp_gtf_path) { exit 1, 'params.cnv_repeat_gtf (or params.snpeff_gtf) must be set for run_methylation' }
             methylation_compare(
@@ -471,8 +385,7 @@ workflow {
         }
     }
 
-    // 7b. REPEAT EXPANSIONS -- Straglr, haplotype from the BAM's HP tags,
-    //     then mild vs severe per locus
+    // 7b. REPEAT EXPANSIONS -- Straglr
     straglr( phased_bam_ch, samtools_fai_index )
     haplotype_annotate_straglr( straglr.out.straglr.join( phased_bam_ch ) )
     if (params.family_json && params.run_repeat_compare) {
@@ -485,8 +398,7 @@ workflow {
         int_repeat_ch = repeat_compare.out.repeat_pairs_ch
     }
 
-    // 7c. CNV -- Spectre, haplotype from the BAM's HP tags, then mild vs
-    //     severe gene copy number
+    // 7c. CNV -- Spectre
     spectre( phased_bam_ch, samtools_fai_index )
     haplotype_annotate_spectre( spectre.out.spectre_bed_ch.join( phased_bam_ch ) )
     if (params.family_json && params.run_cnv_compare) {
@@ -495,15 +407,10 @@ workflow {
         int_cnv_ch = cnv_compare.out.cnv_pairs_ch
     }
 
-    // 7d. PARAPHASE -- paralog / segmental-duplication genes, per sample
+    // 7d. PARAPHASE
     paraphase( phased_bam_ch, samtools_fai_index )
 
     ////////////////// 8. INTEGRATION (trio families only) /////////////////////
-    // Every mild vs severe result per (pair, gene) -- variants (6), repeats
-    // (7b), CNV (7c), methylation (7a), whichever ran -- with the sibs'
-    // sharing there (IBD2 = the difference wasn't inherited), the linkage
-    // p, a gene ranking and the candidates' parent of origin
-    // (<results>/10_modifier_analysis/cohort.modifier_*.tsv)
     if (run_trio && cmp_gtf_path) {
         MODIFIER_INTEGRATION(
             file(params.family_json), file(cmp_gtf_path, checkIfExists: true),

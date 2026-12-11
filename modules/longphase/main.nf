@@ -24,8 +24,6 @@ process LONGPHASE {
     """
     set -euo pipefail
 
-    # LongPhase can read VCF, but keeping bgzipped/indexed output is nicer downstream.
-    # Use --indels if the Clair3 VCF contains SNPs + small indels.
     name=\$(basename ${vcf})
     name=\${name%.vcf.gz}
     name=\${name%.vcf}
@@ -80,17 +78,13 @@ process LONGPHASE_SV {
 
         tuple val(sampleID), path("*.longphase_sv.vcf.gz"), path("*.longphase_sv.vcf.gz.tbi"), emit : longphase_sv_vcf_ch
 
-        // longphase's phased SVs (same phase blocks as the SNV VCF + BAM above);
-        // the only SV VCF downstream uses (SV_TRIO_ORIGIN, consolidation).
-        // Named *.sniffles.vcf.gz so consolidate_variants.py still sees it as Sniffles.
+        // phased SVs; named *.sniffles.vcf.gz for consolidate_variants.py
         tuple val(sampleID), path("*.longphase_sv.SV.sniffles.vcf.gz"), path("*.longphase_sv.SV.sniffles.vcf.gz.tbi"), emit : longphase_sv_sv_vcf_ch
 
     script:
     """
     set -euo pipefail
 
-    # LongPhase can read VCF, but keeping bgzipped/indexed output is nicer downstream.
-    # Use --indels if the Clair3 VCF contains SNPs + small indels.
     name=\$(basename ${sv_vcf})
     name=\${name%.vcf.gz}
     name=\${name%.vcf}
@@ -105,8 +99,7 @@ process LONGPHASE_SV {
         --indels \\
         --ont
 
-    # LongPhase writes the phased SNVs/indels to <prefix>.vcf and, with
-    # --sv-file, the phased SVs to <prefix>_SV.vcf
+    # outputs: <prefix>.vcf (SNVs) and <prefix>_SV.vcf
     PHASED_VCF="\$name.longphase_sv.vcf"
     SV_VCF="\$name.longphase_sv_SV.vcf"
     if [ ! -s "\$SV_VCF" ]; then

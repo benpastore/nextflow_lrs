@@ -3,10 +3,7 @@ nextflow.enable.dsl=2
 include { DORADO_BASECALL } from '../modules/dorado/main.nf'
 include { SAMTOOLS_CONVERT_BAM_TO_FASTQ } from '../modules/samtools/main.nf'
 
-// Alternative pipeline entry point: basecall directly from pod5 instead of
-// starting from an already-basecalled unaligned bam/fastq (parse_design).
-// Produces the same (sampleID, fastq, unal_bam) shape parse_design.out.ont
-// does, so it drops straight into DORADO_TRIM in main.nf unchanged.
+// Alternative entry: basecall from pod5; same output shape as parse_design
 workflow pod5_basecall {
 
     take:

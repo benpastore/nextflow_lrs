@@ -18,12 +18,7 @@ process HIFASIM {
 
     name=\$(basename ${reads} .fastq.gz)
 
-    # No --ont: herro-corrected reads are FASTA (no quality scores, see
-    # HERRO_INFERENCE) under a misleading .fastq.gz name. --ont mode hard-
-    # requires real FASTQ and refuses FASTA regardless of extension/naming
-    # ("is in fasta format rather than fastq format"); hifiasm's default
-    # HiFi-mode path has always accepted plain FASTA, so treat the
-    # corrected reads as HiFi-equivalent input instead.
+    # no --ont: HERRO reads are FASTA
     hifiasm \\
         -t64 \\
         -o \$name \\
@@ -52,12 +47,7 @@ process HIFASIM_TRIO {
 
     name=\$(basename ${reads} .fastq.gz)
 
-    # No --ont: herro-corrected reads are FASTA (no quality scores, see
-    # HERRO_INFERENCE) under a misleading .fastq.gz name. --ont mode hard-
-    # requires real FASTQ and refuses FASTA regardless of extension/naming
-    # ("is in fasta format rather than fastq format"); hifiasm's default
-    # HiFi-mode path has always accepted plain FASTA, so treat the
-    # corrected reads as HiFi-equivalent input instead.
+    # no --ont: HERRO reads are FASTA
     hifiasm \\
         -t64 \\
         -1 ${pat_yak} \\

@@ -1,19 +1,5 @@
-// Modifier-gene search (variant-based), see bin/modifier_variants.py and
-// bin/gene_recurrence.py. Plain genotype rules -- no statistical model and no
-// allele-frequency filter.
-//
-// MODIFIER_VARIANTS  one task for the whole cohort: every discordant
-//                    family's mild child vs its severe sib(s), with the
-//                    concordant (severe-only) families' severe children as
-//                    extra exclusion controls -> per family, passing genes (homozygous / compound_het /
-//                    regulatory), the mild + severe VCFs of the supporting
-//                    variants with hap-ibd IBD state + AF, a variant table,
-//                    every mild AND severe variant in each passing gene
-//                    (gene_variants.tsv.gz) and a per-step count summary
-// GENE_RECURRENCE    whole cohort: how many mild children each gene passes
-//                    in; for genes passing in >= modifier_min_mild of them,
-//                    all mild / severe variants in the gene as two deduplicated
-//                    AlphaGenome / AlphaMissense input VCFs (mild, severe)
+// MODIFIER_VARIANTS: per discordant family, mild child vs severe sib(s) -> passing genes
+// GENE_RECURRENCE:   mild children per gene; recurrent genes -> AlphaGenome / AlphaMissense VCFs
 
 process MODIFIER_VARIANTS {
 
@@ -57,8 +43,7 @@ process MODIFIER_VARIANTS {
         -gtf ${gtf} \\
         -sv_match_dist ${params.modifier_sv_match_dist}
 
-    # bgzip + tabix when the container has WORKING ones (the rnaseq image's
-    # bgzip is on PATH but missing libcrypto.so.1.0.0), plain gzip otherwise
+    # bgzip + tabix if they work in this container, else gzip
     use_bgzip=0
     if command -v bgzip >/dev/null 2>&1 && printf '' | bgzip -c >/dev/null 2>&1; then use_bgzip=1; fi
     for f in */*.mild.vcf */*.severe.vcf; do
@@ -107,11 +92,7 @@ process GENE_RECURRENCE {
     """
 }
 
-// Final mild vs severe summary (bin/modifier_integration.py): variants,
-// repeats, CNV and methylation per (pair, gene), with the sibs' haplotype
-// sharing there (IBD2 = the difference wasn't inherited), the discordant-
-// sib linkage p, a gene ranking and the candidates' parent of origin.
-// Every evidence input is optional (NO_FILE).
+// Final mild vs severe summary per (pair, gene) + gene ranking; every input optional (NO_FILE)
 
 process MODIFIER_INTEGRATION {
 

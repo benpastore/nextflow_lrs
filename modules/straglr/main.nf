@@ -24,13 +24,7 @@ process STRAGLR {
 
     name=\$(basename ${bam} .bam)
 
-    # straglr's tre.py encodes internal state as read_id:qstart:qend:tpos:tlen
-    # and splits on ':', assuming read IDs never contain one -- but herro
-    # names split-fragment reads like <uuid>:0/:1/... (see MINIMAP2_ALIGN's
-    # -y comment for the same underlying quirk), which breaks that split
-    # ("too many values to unpack"). No samtools binary in this container
-    # (straglr's own conda deps are just trf/blast/pysam/pybedtools), so
-    # sanitize QNAMEs with pysam directly rather than shelling out.
+    # straglr splits read IDs on ':' -- HERRO IDs (<uuid>:0) break it, so sanitize QNAMEs
     python3 - <<PYEOF
 import pysam
 inp = pysam.AlignmentFile("${bam}", "rb")
@@ -56,12 +50,7 @@ PYEOF
         --nprocs ${task.cpus} \\
         ${params.straglr_args ?: ''}
 
-    # sanity check: straglr's BED must start with its own "#chrom" header --
-    # a run once produced a BED whose header had a filename glued in front
-    # of it ("<prefix>.straglr.haplotagged.tsv#chrom..."); fail here, in the
-    # task that wrote it, rather than letting it reach downstream parsers
-    # timestamps are diagnostic only -- never fail the task over them
-    # (this container's ls is BusyBox: --full-time, not --time-style)
+    # fail if the BED header is malformed
     ls -l --full-time \${name}.straglr.bed \${name}.straglr.tsv >&2 || true
     first=\$(head -n 1 \${name}.straglr.bed)
     if [[ "\$first" != "#chrom"* ]]; then

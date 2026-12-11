@@ -1,8 +1,4 @@
-// lbcb-sci/herro (https://github.com/lbcb-sci/herro) -- GPU deep-learning
-// ONT self-correction. NOT the same tool as the old hybrid Illumina+ONT
-// "HERO" (kangxiongbin/HERO) this replaced -- herro never touches Illumina
-// data, it corrects ONT reads via all-vs-all self-alignment + neural-net
-// inference, so there's no illumina_design-style per-sample gating here.
+// HERRO GPU self-correction of ONT reads
 
 process HERRO_PREPROCESS {
 
@@ -16,8 +12,7 @@ process HERRO_PREPROCESS {
         tuple val(sampleID), path("${sampleID}.herro_preprocessed.fastq.gz"), emit: preprocessed_ch
 
     script:
-    // "parts to split job into" -- herro's own knob for bounding memory on
-    // large read sets (chunks the porechop/duplex_tools trimming step).
+    // HERRO's parts-to-split knob, bounds memory
     def parts = params.herro_preprocess_parts ?: 4
     """
     #!/bin/bash
@@ -83,12 +78,7 @@ process HERRO_INFERENCE {
         ${preprocessed_fastq} \\
         ${sampleID}.herro.corrected.fasta
 
-    # herro writes corrected sequence as FASTA (no per-base quality, since
-    # inference re-derives consensus rather than keeping raw basecalls) --
-    # gzip and keep the .fastq.gz name anyway so basename(...) .fastq.gz
-    # calls downstream (hifiasm/minimap2, which both auto-detect FASTA vs
-    # FASTQ by content, not extension) keep producing clean sample-name-based
-    # output prefixes.
+    # HERRO writes FASTA; keep the .fastq.gz name so downstream prefixes stay clean
     gzip -c ${sampleID}.herro.corrected.fasta > ${sampleID}.herro.corrected.fastq.gz
     """
 }

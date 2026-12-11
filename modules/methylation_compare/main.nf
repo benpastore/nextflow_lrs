@@ -1,11 +1,4 @@
-// Mild vs severe promoter methylation per parental haplotype (trio families,
-// --run_methylation). See bin/methylation_compare.py.
-//
-// Children's modkit HP-partitioned bedMethyl + the longphase_sv VCF those HP
-// tags came from, the parents' Clair3 VCFs (to assign each phase block's HP1
-// to a parent), and the sibling-sharing segments (shared / not_shared
-// haplotype per side). Whole cohort in one process, files staged next to
-// two manifests.
+// Mild vs severe promoter methylation per parental haplotype (one cohort task)
 
 process METHYLATION_COMPARE {
 

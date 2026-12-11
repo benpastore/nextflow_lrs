@@ -27,8 +27,6 @@ process WHATSHAP_PHASE {
 
     bcftools index -f -t \$name.whatshapphase.vcf.gz
 
-    #mv phased.vcf.gz \$name.whatshapphase.vcf.gz
-    #mv phased.vcf.gz.tbi \$name.whatshapphase.vcf.gz.tbi
     """
 }
 
@@ -70,29 +68,8 @@ process WHATSHAP_PHASE_FAMILY {
     tag "${family}"
     publishDir "${params.results}/06_variants/whatshap_family_phased", mode: params.publish_mode
 
-    // Joint pedigree phasing of a whole family -- every child + both parents
-    // in ONE whatshap run (one .ped, one multi-sample VCF, every member's
-    // reads), then split back into one phased VCF per child. With
-    // --run_trio_analysis the per-child output REPLACES longphase_sv as the
-    // child's phased small-variant VCF for consolidation and the haplotype
-    // analysis (see main.nf stage 4).
-    //
-    // Compared with phasing each child as its own trio, the parents are
-    // themselves phased (their reads + transmission to every child), every
-    // child is phased against the same parental haplotypes, and a genotype
-    // that's Mendelian-inconsistent in one child is judged against all of
-    // them. Parents' reads are optional (params.whatshap_family_parent_reads);
-    // without them the parents contribute genotypes only.
-    //
-    // Genotypes: FAMILY_VCF's merged family VCF (every member's Clair3 VCF,
-    // normalized, merged, missing filled from the gVCFs).
-    // Sniffles SVs aren't phased (whatshap phases SNVs/indels only).
-    // Run per chromosome in parallel inside this job
-    // (params.whatshap_family_jobs at a time), then concatenated.
-    //
-    // Outputs: <child>.trio.whatshapphase.vcf.gz per child (child column,
-    // sites where the child carries ALT -- same name/content contract as the
-    // old per-child trio step) and <family>.family.whatshapphase.vcf.gz.
+    // Pedigree phasing of a whole family in one whatshap run, per chromosome, then
+    // split into one VCF per child (replaces longphase for these children).
     input:
         tuple val(ref), val(ref_fai)
         tuple val(family), val(father), val(mother), val(children),
@@ -123,9 +100,7 @@ process WHATSHAP_PHASE_FAMILY {
     printf "%s\\t%s\\t0\\t0\\t1\\t0\\n" "${family}" "${father}" >> ${family}.ped
     printf "%s\\t%s\\t0\\t0\\t2\\t0\\n" "${family}" "${mother}" >> ${family}.ped
 
-    # 2) ONE multi-sample VCF, already built by FAMILY_VCF (whatshap's
-    #    pedigree mode phases only the genotypes in its first positional VCF).
-    #    Sample columns must include every .ped ID.
+    # 2) multi-sample VCF from FAMILY_VCF
     ln -sf ${family_vcf} family.vcf.gz
     ln -sf ${family_tbi} family.vcf.gz.tbi
     in_vcf=\$(bcftools query -l family.vcf.gz | tr '\\n' ' ')
@@ -136,8 +111,7 @@ process WHATSHAP_PHASE_FAMILY {
         fi
     done
 
-    # 3) reads: pedigree mode assigns reads to samples by @RG SM, so every
-    #    BAM needs a read group whose SM is its sample; add one when missing
+    # 3) every BAM needs an @RG with SM = sample
     bams=()
     for pair in ${bam_pairs}; do
         s=\${pair%%:*}; b=\${pair#*:}
@@ -159,16 +133,13 @@ pysam.index('-@', '${task.cpus}', 'rg_\$s.bam')
         fi
     done
 
-    # 4) phase per chromosome, ${n_jobs} at a time. Each chromosome's input
-    #    is subset first so its output holds only that chromosome.
+    # 4) phase per chromosome, ${n_jobs} at a time
     mkdir -p chunks
     phase_chrom() {
         c=\$1
         bcftools view -r "\$c" -Oz -o "chunks/in.\$c.vcf.gz" family.vcf.gz
         bcftools index -f -t "chunks/in.\$c.vcf.gz"
-        # --recombination-list crashes in whatshap 2.1 (AssertionError in
-        # find_recombination) on a chromosome with nothing phased, e.g. chrM;
-        # retry such a chromosome without it (no recombination rows for it)
+        # --recombination-list crashes on chromosomes with nothing phased (e.g. chrM): retry without it
         if whatshap phase \\
               --ped ${family}.ped \\
               --reference ${ref} \\
@@ -210,9 +181,7 @@ pysam.index('-@', '${task.cpus}', 'rg_\$s.bam')
     bcftools concat -Oz -o ${family}.family.whatshapphase.vcf.gz \$(for c in \$chroms; do echo "chunks/out.\$c.vcf.gz"; done)
     bcftools index -f -t ${family}.family.whatshapphase.vcf.gz
 
-    # 4b) whatshap's inferred crossovers (--recombination-list), one table
-    #     for the family: the first chunk's header line(s), then every row.
-    #     Exploratory -- nothing downstream reads it yet.
+    # 4b) whatshap crossovers, one table per family (not used downstream)
     : > ${family}.recombination.tsv
     hdr=0
     for c in \$chroms; do

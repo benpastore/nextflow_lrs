@@ -1,12 +1,4 @@
-// 1000 Genomes allele frequencies native to T2T-CHM13: the T2T consortium's
-// recall of all 3,202 high-coverage 1KGP samples against CHM13 (Aganezov et
-// al. 2022), reduced once to a small sites-only VCF whose INFO/AF is
-// recomputed over the unrelated EUR samples (comparable to gnomAD AF_nfe).
-// Read by ANNOTATE_AF (INFO/KG_AF_EUR, see GnomadNFEAnnotator in
-// bin/_modifier_common.py) alongside the Ensembl gnomAD projection, which
-// misses sites where CHM13 carries the minor allele. "Build once, reuse
-// forever" -- published under kg_af_dir, which the kg_af subworkflow
-// (subworkflows/ont.nf) checks first.
+// 1000 Genomes EUR allele frequencies on CHM13 (sites-only VCF for ANNOTATE_AF); built once
 
 process KG_AF_SITES {
 
@@ -22,15 +14,13 @@ process KG_AF_SITES {
         path("${stem}.EUR.sites.vcf.gz"), emit: sites_ch
 
     script:
-    // not simpleName: per-chromosome files share everything before the
-    // first dot (e.g. 1kgp.chr1.recalibrated...vcf.gz)
+    // not simpleName: per-chromosome files share the first dot-prefix
     stem = vcf.name.replaceAll(/\.vcf(\.gz)?$/, '')
     """
     #!/bin/bash
     set -euo pipefail
 
-    # unrelated EUR samples: no parents listed in the 1KGP pedigree/population
-    # panel (drops the trio children), columns located by header name
+    # unrelated EUR samples
     awk 'NR == 1 { for (i = 1; i <= NF; i++) c[\$i] = i
                    if (!c["SampleID"] || !c["Superpopulation"] || !c["FatherID"] || !c["MotherID"]) {
                        print "ERROR: panel needs SampleID/FatherID/MotherID/Superpopulation columns" > "/dev/stderr"; exit 1 }

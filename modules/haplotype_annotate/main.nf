@@ -1,18 +1,9 @@
-// Post-hoc haplotype annotation for callers with no native phasing mode
-// (see bin/annotate_haplotype.py for why: Straglr and Spectre don't read the
-// HP:i:1/HP:i:2 tags already present on the haplotagged BAM they're called
-// against). Clair3 SNVs and Sniffles SVs (phased together by longphase_sv)
-// need no equivalent step -- they already carry real phase.
+// HP-tag haplotype annotation for Straglr / Spectre (no native phasing)
 
 process HAPLOTYPE_ANNOTATE_STRAGLR {
 
     tag "$sampleID"
-    // needs python3 + samtools (annotate_haplotype.py shells out to
-    // `samtools view -d HP:...`) -- the plain samtools biocontainer doesn't
-    // reliably ship python3, so use the general-purpose env other bin/
-    // python scripts in this pipeline use (see CONSOLIDATE_VARIANTS,
-    // modules/consolidate_variants/main.nf), which BAM_COMPARE
-    // (modules/deeptools/main.nf) already confirms also has samtools.
+    // needs python3 + samtools
     label 'low'
 
     publishDir "${params.results}/06_variants/straglr", mode: params.publish_mode
@@ -81,9 +72,7 @@ process HAPLOTYPE_ANNOTATE_SPECTRE {
 process INDEX_SPECTRE_HAPLOTAGGED_BED {
 
     tag "$sampleID"
-    // the rnaseq container's bgzip is broken (missing libcrypto.so.1.0.0),
-    // same underlying issue INDEX_SNIFFLES_VCF works around -- compress +
-    // index under the bcftools container instead.
+    // rnaseq container's bgzip is broken: compress in the bcftools container
     label "bcftools"
     publishDir "${params.results}/06_variants/spectre", mode: params.publish_mode
 

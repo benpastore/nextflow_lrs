@@ -11,13 +11,8 @@ process DIPCALL {
 
     output:
         tuple val(sampleID), path("*.dip.vcf.gz"), path("*.dip.vcf.gz.tbi"),     emit: dipcall_ch
-        //tuple val(sampleID), path("*.dip.vcf.gz"),     emit: vcf
-        //tuple val(sampleID), path("*.dip.vcf.gz.tbi"), emit: tbi
-        //tuple val(sampleID), path("*.dip.bed"),         emit: bed
-        //tuple val(sampleID), path("*.pair.vcf.gz"),     emit: pair_vcf
         tuple val(sampleID), path("*.hap1.bam"),        emit: hap1_bam
         tuple val(sampleID), path("*.hap2.bam"),        emit: hap2_bam
-        //path "versions.yml",                        emit: versions
 
     script:
     def prefix   = sampleID

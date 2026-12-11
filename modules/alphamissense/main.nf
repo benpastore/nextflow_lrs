@@ -1,18 +1,8 @@
-// AlphaMissense missense-pathogenicity lookup for the same candidate VCFs as
-// AlphaGenome (bin/gene_recurrence.py's candidate_variants.{mild,severe}.chm13.vcf,
-// one chain per side, published under .../alphamissense/<side>; see
-// bin/run_alphamissense.py) -- only SNVs in protein-coding sequence get a
-// score. Runs independently: it lifts its own copy and never touches the
-// alphagenome processes, so turning it on doesn't invalidate their cache.
-// Three steps: index the AlphaMissense table once (PREPARE_ALPHAMISSENSE_INDEX,
-// skipped when an index already exists), lift the SNVs CHM13 -> hg38
-// (LIFTOVER_ALPHAMISSENSE_VARIANTS), then look them up (ALPHAMISSENSE).
+// AlphaMissense lookup for the candidate VCFs (SNVs in coding sequence only); independent of AlphaGenome
 
 process PREPARE_ALPHAMISSENSE_INDEX {
 
-    // "Build once, reuse forever" (same pattern as SNPEFF_BUILD): published
-    // under alphamissense_index_dir, which the alphamissense subworkflow
-    // (subworkflows/ont.nf) checks first, so this only runs on the first run.
+    // built once, published under alphamissense_index_dir
     label 'alphamissense_index'
     publishDir "${params.alphamissense_index_dir ?: "${params.results}/00_resources/alphamissense"}", mode: params.publish_mode
 
@@ -35,11 +25,7 @@ process PREPARE_ALPHAMISSENSE_INDEX {
 
 process LIFTOVER_ALPHAMISSENSE_VARIANTS {
 
-    // SNVs only (AlphaMissense scores nothing else). Plain CrossMap vcf:
-    // the Fail(REF==ALT) sites that LIFTOVER_ALPHAGENOME_VARIANTS recovers
-    // by flipping are left in the .unmap here -- hg38's reference residue
-    // there IS the candidate allele, so there's no missense change to score
-    // (run_alphamissense.py reports them as hg38_ref_is_candidate).
+    // SNVs only; REF==ALT failures stay unmapped (nothing to score)
     label 'crossmap'
     tag "${side}"
     publishDir "${params.results}/10_modifier_analysis/variants/alphamissense/${side}", mode: params.publish_mode

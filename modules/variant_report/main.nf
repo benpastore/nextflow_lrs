@@ -1,10 +1,4 @@
-// Final per-variant report for the recessive/dominant-modifier PASS
-// candidates -- joins modifier-search info, cohort carriers (mild/severe),
-// gnomAD AF, snpEff, AlphaMissense and AlphaGenome into one table -- plus a
-// variant funnel (cohort.variant_funnel.tsv): counts in/out of every step. See
-// bin/build_variant_report.py. The candidate/hg38 VCF, .unmap and AlphaGenome inputs are
-// optional: pass file("NO_FILE") and their columns are left empty (each is
-// staged into its own subdir so multiple NO_FILE placeholders don't collide).
+// Per-variant report for modifier candidates + variant funnel; optional inputs take NO_FILE
 
 process VARIANT_REPORT {
 

@@ -1,31 +1,9 @@
-// AlphaGenome functional scoring of every mild / severe variant in the
-// recurrent modifier genes (bin/gene_recurrence.py's
-// candidate_variants.{mild,severe}.chm13.vcf, one chain per side, published
-// under .../alphagenome/<side>) --
-// for this SMA study, restricted to motor-neuron-relevant tissue (see
-// bin/run_alphagenome.py). Lift CHM13 -> hg38 since AlphaGenome is trained
-// on that build (LIFTOVER_ALPHAGENOME_VARIANTS, via CrossMap), then score
-// locally against a pre-downloaded Kaggle AlphaGenome weights directory
-// (ALPHAGENOME, chunked) and/or via the hosted API (ALPHAGENOME_API).
-// Whole cohort in one chain, not per sample.
+// AlphaGenome scoring of mild / severe recurrent-gene variants (CHM13 -> hg38 liftover first)
 
 process FETCH_CHM13_TO_HG38_CHAIN {
 
-    // Only runs when params.chm13_to_hg38_chain is unset -- fetches
-    // UCSC's own official CHM13v2(hs1)->hg38 liftOver chain rather than
-    // generating one from scratch via alignment (UCSC already did that
-    // carefully; re-deriving it would be slower and more error-prone for
-    // no benefit). Cached under results permanently ("build once, reuse
-    // forever", same pattern as SNPEFF_BUILD / the snpeff_db_exists check
-    // in the snpeff subworkflow, subworkflows/ont.nf) so subsequent runs
-    // don't redownload.
-    //
-    // This runs as a Slurm job, i.e. on a compute node -- if your cluster
-    // blocks outbound internet from compute nodes (common), this will fail
-    // loudly rather than hang. If it does, fetch the file once yourself
-    // from a login/data-transfer node:
-    //   wget https://hgdownload.soe.ucsc.edu/hubs/GCA/009/914/755/GCA_009914755.4/liftOver/chm13v2-hg38.over.chain.gz
-    // and point params.chm13_to_hg38_chain at it to skip this step entirely.
+    // Fetches UCSC's CHM13 -> hg38 chain when chm13_to_hg38_chain is unset; cached.
+    // Needs internet on the compute node -- otherwise download it and set chm13_to_hg38_chain.
     label 'low'
     publishDir "${params.results}/00_resources/liftover", mode: params.publish_mode
 
@@ -41,15 +19,13 @@ process FETCH_CHM13_TO_HG38_CHAIN {
         "https://hgdownload.soe.ucsc.edu/hubs/GCA/009/914/755/GCA_009914755.4/liftOver/chm13v2-hg38.over.chain.gz" \\
         || { echo "ERROR: failed to download the liftover chain -- if your cluster blocks internet on compute nodes, fetch it manually from a login node instead (see comment above this process in modules/alphagenome/main.nf) and set params.chm13_to_hg38_chain" >&2; exit 1; }
 
-    # sanity-check: a truncated download or an HTML error page saved as
-    # .gz would otherwise be cached and silently reused on every future run.
+    # reject truncated / HTML downloads
     size=\$(stat -c%s chm13v2-hg38.over.chain.gz 2>/dev/null || stat -f%z chm13v2-hg38.over.chain.gz)
     if [ "\$size" -lt 100000 ]; then
         echo "ERROR: downloaded chain file is suspiciously small (\${size} bytes) -- likely a failed/partial download" >&2
         exit 1
     fi
-    # pipefail off in a subshell: head exits after one line, so zcat gets
-    # SIGPIPE (141) and would otherwise fail this check on a valid file.
+    # pipefail off: head causes SIGPIPE on zcat
     if ! (set +o pipefail; zcat chm13v2-hg38.over.chain.gz | grep -v '^#' | head -n 1 | grep -q '^chain '); then
         echo "ERROR: downloaded file doesn't look like a chain file (first non-comment line isn't a 'chain' record)" >&2
         exit 1
@@ -82,12 +58,7 @@ process LIFTOVER_ALPHAGENOME_VARIANTS {
     CrossMap vcf ${chain} ${vcf} ${hg38_genome} candidate_variants.hg38.raw.vcf
     touch candidate_variants.hg38.raw.vcf.unmap
 
-    # Fail(REF==ALT): hg38's reference base IS the candidate's ALT (CHM13 and
-    # hg38 carry different alleles there). CrossMap 0.7.4 drops these before
-    # --no-comp-alleles is even checked, and the .unmap keeps only the CHM13
-    # record -- so lift just their positions with bed mode (coordinates only,
-    # no allele logic; strand in column 6) and let flip_ref_alt_alleles.py
-    # rewrite them as hg38 REF (= candidate allele) > CHM13 REF.
+    # REF==ALT failures: lift positions in bed mode, flip_ref_alt_alleles.py rewrites alleles
     awk -F'\\t' 'BEGIN{OFS="\\t"} \$NF=="Fail(REF==ALT)" && length(\$4)==1 && length(\$5)==1 {print \$1, \$2-1, \$2, \$3, 0, "+"}' \\
         candidate_variants.hg38.raw.vcf.unmap > ref_eq_alt.chm13.bed
     if [ -s ref_eq_alt.chm13.bed ]; then
@@ -115,12 +86,7 @@ process LIFTOVER_ALPHAGENOME_VARIANTS {
 
 process ALPHAGENOME {
 
-    // One task per chunk of candidates (params.alphagenome_chunk_size), so
-    // a cohort's scoring spreads across several GPU jobs instead of one
-    // long one that hits the time limit -- the model scores one variant at a
-    // time (~1 s/variant on GPU), there's no batching within a process. A
-    // failed chunk reruns alone on -resume. Chunk outputs aren't published;
-    // MERGE_ALPHAGENOME_CHUNKS joins them into cohort.alphagenome.tsv.
+    // one GPU task per alphagenome_chunk_size candidates; merged by MERGE_ALPHAGENOME_CHUNKS
     label 'alphagenome'
     tag "${side} chunk ${chunk_index + 1}/${n_chunks}"
 
@@ -158,10 +124,7 @@ process ALPHAGENOME {
 
 process MERGE_ALPHAGENOME_CHUNKS {
 
-    // Chunks are contiguous slices of the VID-sorted candidates and their
-    // filenames are zero-padded, so concatenating in filename order gives
-    // the same row order a single unchunked run would. Merges both the
-    // per-variant chunks and the per-gene chunks (-gene_output).
+    // filename order = original row order
     label 'low'
     tag "${side}"
     publishDir "${params.results}/10_modifier_analysis/variants/alphagenome/${side}", mode: params.publish_mode
@@ -193,14 +156,8 @@ process MERGE_ALPHAGENOME_CHUNKS {
 
 process ALPHAGENOME_API {
 
-    // Backup to ALPHAGENOME: same script and inputs, but scores via
-    // DeepMind's hosted API instead of local GPU inference. CPU-only, but
-    // needs internet from the compute node. Publishes to its own dir so it
-    // can run alongside ALPHAGENOME without clobbering its output.
-    //
-    // API key via a Nextflow secret, so it never lands in .command.sh or
-    // the work dir. Set it once on OSC:
-    //   nextflow secrets set ALPHAGENOME_API_KEY <your key>
+    // Hosted-API alternative to ALPHAGENOME. Needs internet and the secret:
+    //   nextflow secrets set ALPHAGENOME_API_KEY <key>
     label 'alphagenome_api'
     tag "${side}"
     publishDir "${params.results}/10_modifier_analysis/variants/alphagenome_api/${side}", mode: params.publish_mode

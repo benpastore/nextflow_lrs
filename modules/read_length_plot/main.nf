@@ -1,8 +1,4 @@
-// Publication-quality read-length histogram (reads vs length, N50 marked)
-// per sample -- see bin/plot_read_length.py. Reads the same trimmed FASTQ
-// NANOPLOT_RAW does, but is fully independent of it: nothing downstream
-// consumes its output, so adding/changing it never invalidates any other
-// step's -resume cache.
+// Read-length histogram + N50 per sample
 
 process READ_LENGTH_PLOT {
 

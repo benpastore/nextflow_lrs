@@ -1,11 +1,6 @@
 nextflow.enable.dsl=2
 
-// De novo assembly branch (hifiasm -> gfatools -> dorado polish -> dipcall /
-// hapdiff). Moved out of main.nf unchanged; OFF by default
-// (params.assemble_genome = false) while the analysis focuses on the
-// alignment-based calls. With --assemble_genome true its dipcall/hapdiff calls
-// are published on their own; they are NOT merged into the alignment-based
-// master VCF (consolidate_variants).
+// De novo assembly (hifiasm -> dorado polish -> dipcall / hapdiff); off by default, not merged into the master VCF
 
 include { hifasim; hifasim_trio; gfatools; dorado; genome_stats; minimap2_map_asm_to_ref;
           chrom_coverage; dipcall; hapdiff } from './ont.nf'
@@ -19,9 +14,7 @@ workflow assembly {
         samtools_fai_index
 
     main :
-        // children with both parents' yak dbs get trio-binning, everyone else
-        // the regular assembly. join(remainder) pads a miss with ONE null, so
-        // no-trio tuples are (sid, bam, fastq, null) -- index, don't destructure.
+        // trio-binning when both parents' yak dbs exist; no-trio tuples are (sid, bam, fastq, null)
         gate = ont_ch
             .join( trio_assembly, remainder: true )
             .branch {

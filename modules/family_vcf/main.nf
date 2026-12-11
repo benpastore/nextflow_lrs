@@ -1,12 +1,4 @@
-// One multi-sample VCF per family (both parents + every child) for
-// WhatsHap pedigree phasing (WHATSHAP_PHASE_FAMILY):
-//   1. each member's Clair3 VCF: PASS calls only, left-aligned and split to
-//      biallelic records (bcftools norm -m -any), so the same variant has the
-//      same representation in every member
-//   2. bcftools merge -m none (records stay biallelic)
-//   3. a member with no call at a site: 0/0 if that member's Clair3 gVCF
-//      is confidently hom-ref there (GQ >= params.gvcf_min_gq), otherwise
-//      left missing (bin/fill_gvcf_refcalls.py)
+// One multi-sample VCF per family for WhatsHap: PASS + norm, merge, missing -> 0/0 where the gVCF is hom-ref
 
 process FAMILY_VCF {
 
