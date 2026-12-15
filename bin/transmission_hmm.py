@@ -14,7 +14,16 @@ VCF (WHATSHAP_PHASE_FAMILY output: both parents + every child).
    otherwise (e = -error, genotype error rate). Transition = switching hap
    between two sites d bp apart, p = min(0.5, d * -recomb_rate)
    (default 1e-8 / bp = 1 cM/Mb). Viterbi gives the most likely path;
-   each run of one state is a transmission segment. The HMM restarts at
+   each run of one state is a transmission segment.
+   Only SNVs where the parent, child and other parent all have GQ >= -min_gq
+   are used as observations (a GT filled to 0/0 from the gVCF has no GQ but
+   already passed the gVCF GQ cutoff): long-read indel genotypes, mostly
+   homopolymer length errors, are too noisy and made the path switch every
+   few hundred kb. After Viterbi, runs shorter than -min_segment_bp are
+   flipped into their neighbours, shortest (fewest sites) first: real
+   crossovers are ~1-4 per chromosome per meiosis, so a short run is a
+   genotype or phase error. Every variant (indels and SVs included) still
+   gets the haplotype of the segment covering it. The HMM restarts at
    every parent phase block (hap 1 / hap 2 labels don't carry across
    blocks). A switch inside a block = a crossover in that child's meiosis
    (or a phase/genotype error; with >= 2 children, a switch in every child
@@ -26,6 +35,10 @@ VCF (WHATSHAP_PHASE_FAMILY output: both parents + every child).
    het, parents' genotypes decide it        -> paternal / maternal (mendelian)
      (one parent 0/0 and the other carries ALT; or one hom ALT, other het)
    het, ALT in neither parent (both 0/0)    -> unknown, de_novo = 1
+   het, one parent uncalled, the other decides it
+                                            -> paternal / maternal (mendelian_one_parent)
+     (called parent 0/0 -> ALT came from the uncalled one, unless de novo;
+      called parent hom ALT -> ALT came from the called one)
    het, otherwise (typically both parents het): the allele each parent
      put on its transmitted haplotype at this site, from the segments
      -> paternal / maternal (transmission); conflicting or no segment -> unknown
@@ -62,13 +75,20 @@ def opener(path):
 
 class Call:
     """One sample's biallelic genotype at a site."""
-    __slots__ = ("alleles", "phased", "ps")
+    __slots__ = ("alleles", "phased", "ps", "gq")
 
-    def __init__(self, gt, ps):
+    def __init__(self, gt, ps, gq=""):
         self.phased = "|" in gt
         a = gt.replace("|", "/").split("/")
         self.alleles = None if any(x in (".", "") for x in a) or len(a) != 2 else (int(a[0]), int(a[1]))
         self.ps = ps if ps not in ("", ".") else None
+        try:
+            self.gq = float(gq)
+        except ValueError:
+            self.gq = None      # missing (e.g. GT filled to 0/0 from the gVCF)
+
+    def good(self, min_gq):
+        return self.alleles is not None and (self.gq is None or self.gq >= min_gq)
 
     @property
     def alt(self):
@@ -96,6 +116,15 @@ def alt_origin(f, m):
     return None
 
 
+def alt_origin_one_parent(f, m):
+    """Origin of a child-het ALT when only one parent is called, or None."""
+    if m is None and f is not None:
+        return {0: "maternal", 2: "paternal"}.get(f)
+    if f is None and m is not None:
+        return {0: "paternal", 2: "maternal"}.get(m)
+    return None
+
+
 def viterbi(obs, positions, err, rate):
     """obs: list of 0/1 (hap consistent with the child), returns state path."""
     le, lm = math.log(err), math.log(1 - err)
@@ -120,7 +149,30 @@ def viterbi(obs, positions, err, rate):
     return path[::-1]
 
 
-def segments_for(sites, child, parent, other, err, rate):
+def smooth_runs(runs, min_bp):
+    """Flip runs shorter than min_bp (fewest informative sites first) into their
+    neighbours until none is left or the block is one run.
+    runs: [[start, end, hap 1/2, n_informative, n_mismatch]], in order."""
+    while len(runs) > 1:
+        short = [i for i, r in enumerate(runs) if r[1] - r[0] < min_bp]
+        if not short:
+            break
+        i = min(short, key=lambda k: (runs[k][3], runs[k][1] - runs[k][0]))
+        r = runs[i]
+        r[2] = 3 - r[2]
+        r[4] = r[3] - r[4]          # its mismatches become its matches
+        merged = [runs[0]]
+        for r in runs[1:]:
+            last = merged[-1]
+            if r[2] == last[2]:
+                merged[-1] = [last[0], r[1], last[2], last[3] + r[3], last[4] + r[4]]
+            else:
+                merged.append(r)
+        runs = merged
+    return runs
+
+
+def segments_for(sites, child, parent, other, err, rate, min_gq, min_seg_bp):
     """[(ps, start, end, hap 1/2, n_informative, n_mismatch)] for one child x parent on one chromosome."""
     blocks = defaultdict(list)    # ps -> [(pos, consistent hap 0/1)]
     span = {}                     # ps -> (min, max) of the parent's phased hets
@@ -130,9 +182,11 @@ def segments_for(sites, child, parent, other, err, rate):
             continue
         lo, hi = span.get(pc.ps, (pos, pos))
         span[pc.ps] = (min(lo, pos), max(hi, pos))
-        c, o = calls[child].alt, calls[other].alt
-        if c is None or o is None:
+        if len(calls["_ref"]) != 1 or len(calls["_alt"]) != 1:
+            continue          # SNVs only
+        if not (pc.good(min_gq) and calls[child].good(min_gq) and calls[other].good(min_gq)):
             continue
+        c, o = calls[child].alt, calls[other].alt
         ok = [(c - pc.alleles[h]) in transmits(o) for h in (0, 1)]
         if ok[0] != ok[1]:
             blocks[pc.ps].append((pos, 0 if ok[0] else 1))
@@ -149,6 +203,7 @@ def segments_for(sites, child, parent, other, err, rate):
                 mism = sum(1 for k in range(start, i) if ob[k][1] != path[k])
                 runs.append([pos[start], pos[i - 1], path[start] + 1, i - start, mism])
                 start = i
+        runs = smooth_runs(runs, min_seg_bp)
         runs[0][0] = min(runs[0][0], span[ps][0])      # extend to the block edges
         runs[-1][1] = max(runs[-1][1], span[ps][1])
         segs += [(ps, *r) for r in runs]
@@ -188,6 +243,10 @@ def main():
     p.add_argument("-outdir", default=".")
     p.add_argument("-error", type=float, default=0.01, help="genotype error rate (HMM emission)")
     p.add_argument("-recomb_rate", type=float, default=1e-8, help="crossover probability per bp")
+    p.add_argument("-min_gq", type=float, default=20,
+                   help="HMM observations: parent, child and other parent GQ >= this (missing GQ = gVCF-filled 0/0, kept)")
+    p.add_argument("-min_segment_bp", type=int, default=1000000,
+                   help="segments shorter than this are merged into their neighbours (0 = off)")
     p.add_argument("-exclude_chroms", default="chrX,chrY,chrM",
                    help="no transmission HMM on these (origin there is mendelian / homozygous only)")
     args = p.parse_args()
@@ -215,7 +274,8 @@ def main():
         if chrom not in exclude:
             for c in children:
                 for role, par, oth in (("father", father, mother), ("mother", mother, father)):
-                    segs, n_blocks = segments_for(sites, c, par, oth, args.error, args.recomb_rate)
+                    segs, n_blocks = segments_for(sites, c, par, oth, args.error, args.recomb_rate,
+                                                  args.min_gq, args.min_segment_bp)
                     idx[(c, role)] = SegIndex(segs)
                     by_ps = defaultdict(int)
                     for s in segs:
@@ -245,8 +305,12 @@ def main():
                 elif f == 0 and m == 0:
                     origin, src, de_novo = "unknown", "", 1
                 else:
-                    origin = alt_origin(f, m) if f is not None and m is not None else None
-                    src = "mendelian" if origin else ""
+                    if f is not None and m is not None:
+                        origin = alt_origin(f, m)
+                        src = "mendelian" if origin else ""
+                    else:
+                        origin = alt_origin_one_parent(f, m)
+                        src = "mendelian_one_parent" if origin else ""
                     if not origin:
                         votes = set()
                         for role, pc, me, them in (("father", fc, "paternal", "maternal"),
@@ -290,11 +354,13 @@ def main():
             fmt = x[8].split(":")
             gi = fmt.index("GT")
             pi = fmt.index("PS") if "PS" in fmt else None
+            qi = fmt.index("GQ") if "GQ" in fmt else None
             calls = {"_ref": x[3], "_alt": x[4]}
             for s, j in col.items():
                 v = x[j].split(":")
                 calls[s] = Call(v[gi] if gi < len(v) else ".",
-                                v[pi] if pi is not None and pi < len(v) else "")
+                                v[pi] if pi is not None and pi < len(v) else "",
+                                v[qi] if qi is not None and qi < len(v) else "")
             sites.append((int(x[1]), calls))
         process_chrom(cur, sites)
 

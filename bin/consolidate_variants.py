@@ -489,7 +489,7 @@ def write_master_vcf(output_path, sample, callers, caller_type, sites, origin=No
         out.write('##INFO=<ID=NUM_ASSEMBLY_CALLERS,Number=1,Type=Integer,Description="Number of assembly-based callers that detected this variant">\n')
         if origin is not None:
             out.write('##INFO=<ID=ORIGIN,Number=1,Type=String,Description="Parental haplotype carrying the ALT: paternal, maternal, both (homozygous) or unknown">\n')
-            out.write('##INFO=<ID=ORIGIN_SOURCE,Number=1,Type=String,Description="How ORIGIN was assigned: mendelian, transmission (HMM), homozygous, phase_block, sv_trio_origin (conflict = transmission evidence disagreed)">\n')
+            out.write('##INFO=<ID=ORIGIN_SOURCE,Number=1,Type=String,Description="How ORIGIN was assigned: mendelian, mendelian_one_parent (other parent uncalled), transmission (HMM), homozygous, phase_block, sv_trio_origin (conflict = transmission evidence disagreed)">\n')
             out.write('##INFO=<ID=DE_NOVO,Number=0,Type=Flag,Description="ALT absent from both parents">\n')
             out.write('##INFO=<ID=PAT_HAP,Number=1,Type=String,Description="Which of the father\'s two haplotypes this child carries here, as <father phase block>:<1|2> (transmission HMM). Comparable between siblings within the same father phase block">\n')
             out.write('##INFO=<ID=MAT_HAP,Number=1,Type=String,Description="Which of the mother\'s two haplotypes this child carries here, as <mother phase block>:<1|2> (transmission HMM). Comparable between siblings within the same mother phase block">\n')

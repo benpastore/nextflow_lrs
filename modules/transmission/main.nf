@@ -36,6 +36,8 @@ process TRANSMISSION_HMM {
         -output_prefix ${family} \\
         -error ${params.transmission_error ?: 0.01} \\
         -recomb_rate ${params.transmission_recomb_rate ?: 1e-8} \\
+        -min_gq ${params.transmission_min_gq != null ? params.transmission_min_gq : 20} \\
+        -min_segment_bp ${params.transmission_min_segment_bp != null ? params.transmission_min_segment_bp : 1000000} \\
         -exclude_chroms ${params.hap_exclude_chroms ?: 'chrX,chrY,chrM'}
 
     python3 ${bed_script} -segments ${family}.transmission_segments.tsv -outdir igv_${family}
