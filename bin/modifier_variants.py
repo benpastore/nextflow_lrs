@@ -3,8 +3,25 @@
 Modifier-variant filtering for the whole cohort in one run: every mild
 child against its severe sibling(s), from their annotated master VCFs (consolidate_variants.py
 -> snpEff -> annotate_af.py: GT:PS per caller, INFO/ORIGIN, ANN,
-gnomAD_AF_NFE, KG_AF_EUR). Plain genotype rules only -- no statistical model,
-no allele-frequency filter (AF is carried through as annotation).
+gnomAD_AF_NFE, KG_AF_EUR). Plain genotype rules only -- no statistical model.
+
+Allele frequency (-max_af, -max_af_compound_het): a variant takes part in a
+rule only if its population AF -- the higher of gnomAD NFE and 1000 Genomes
+EUR -- is below the cap (a variant in neither source counts as rare; SVs
+have no AF and always take part). Homozygous and regulatory variants use
+-max_af; the hets of a compound het use -max_af_compound_het (default: the
+same). A gene with many common hets on both copies passes the compound-het
+rule by chance far more easily than a homozygous variant does, so the
+compound-het cap may need to be stricter.
+
+Confident absence (-sample_gvcf, -absent_min_gq): "absent in the severe sib"
+for a small variant requires the severe sib's gVCF to have a hom-ref call
+with GQ >= -absent_min_gq over the variant; otherwise the severe sib's
+status there is "unknown" (no call, or too little data). An unknown severe
+sib blocks the homozygous and regulatory rules at that variant (it may
+carry it) and doesn't make a het "absent" for the compound-het rule. SVs
+are not in the gVCF and keep their call. Without -sample_gvcf for a severe
+sib, its no-calls count as absent (the old behaviour).
 
 A variant is GENIC when snpEff puts it in a protein-coding gene with one of
 GENIC_TERMS (CDS-affecting, splice, exon, intron, UTR); otherwise it is
@@ -43,6 +60,9 @@ Gene-level rules (per gene, for the mild child):
   regulatory    a non-genic mild variant that no severe sib / concordant
                 severe child carries with the same zygosity; both flanking
                 protein-coding genes pass.
+                With -exclude_intergenic, only non-genic variants snpEff places
+                near a gene (up/downstream within 5 kb, or in a non-coding RNA)
+                are considered; purely intergenic ones are skipped.
 
 Haplotype sharing (when -ibd_segments is given, from sib_sharing.py): before
 the rules, each severe sib's genotype at a mild variant is corrected by
@@ -136,7 +156,10 @@ GENIC_TERMS = {
     "transcript_amplification", "feature_elongation", "feature_truncation",
 }
 
-ZYG_RANK = {"absent": 0, "het": 1, "homo": 2}
+# snpEff terms meaning "no gene within 5 kb" (snpEff's up/downstream window)
+INTERGENIC_TERMS = {"intergenic_region", "intergenic_variant", "conserved_intergenic_variant"}
+
+ZYG_RANK = {"absent": 0, "unknown": 0, "het": 1, "homo": 2}
 REASONS = ("homozygous", "compound_het", "regulatory")
 
 
@@ -183,6 +206,98 @@ def genic_genes(info, coding_genes):
         if a[7] == "protein_coding" or (not a[7] and a[3] in coding_genes):
             genes.update(g for g in a[3].split("&") if g)
     return genes
+
+
+def is_intergenic(line):
+    """True when every snpEff effect of the record is intergenic (no gene, coding or
+    non-coding, overlaps it or lies within snpEff's 5 kb up/downstream window).
+    A record without ANN is not called intergenic."""
+    info = line.split("\t", 8)[7]
+    ann = get_ann(info)
+    if not ann:
+        return False
+    for a in ann:
+        if len(a) < 2 or not all(t in INTERGENIC_TERMS for t in a[1].split("&")):
+            return False
+    return True
+
+
+def pop_af(r):
+    """Higher of the gnomAD NFE / 1000 Genomes EUR AFs, or None when neither has the allele."""
+    afs = []
+    for v in (r.gnomad, r.kg):
+        try:
+            afs.append(max(float(x) for x in str(v).split(",") if x not in ("", ".")))
+        except ValueError:
+            pass
+    return max(afs) if afs else None
+
+
+def is_rare(r, cap):
+    if cap is None or r.svtype:
+        return True
+    af = pop_af(r)
+    return af is None or af < cap
+
+
+class RefIndex(object):
+    """Confident hom-ref stretches (GT 0/0, GQ >= min_gq) of one sample's gVCF,
+    merged, per chromosome."""
+
+    def __init__(self, path, min_gq):
+        from array import array
+        self.iv = {}
+        cur, st, en = None, None, None
+        n_rec = n_ref = 0
+        starts = ends = None
+        with opener(path) as f:
+            for line in f:
+                if line.startswith("#"):
+                    continue
+                x = line.split("\t", 10)
+                if len(x) < 10:
+                    continue
+                n_rec += 1
+                fmt = x[8].split(":")
+                v = x[9].rstrip("\n").split(":")
+                d = dict(zip(fmt, v))
+                if d.get("GT", "").replace("|", "/") not in ("0/0", "0"):
+                    continue
+                try:
+                    if float(d.get("GQ", "nan")) < min_gq:
+                        continue
+                except ValueError:
+                    continue
+                pos = int(x[1])
+                end = get_info_field(x[7], "END")
+                end = int(end) if end else pos + len(x[3]) - 1
+                n_ref += 1
+                if x[0] != cur:
+                    if cur is not None and st is not None:
+                        starts.append(st)
+                        ends.append(en)
+                    cur, st, en = x[0], pos, end
+                    starts, ends = array("l"), array("l")
+                    self.iv[cur] = (starts, ends)
+                    continue
+                if st is not None and pos <= en + 1:
+                    en = max(en, end)
+                else:
+                    if st is not None:
+                        starts.append(st)
+                        ends.append(en)
+                    st, en = pos, end
+            if cur is not None and st is not None:
+                starts.append(st)
+                ends.append(en)
+        self.n_rec, self.n_ref = n_rec, n_ref
+
+    def covers(self, chrom, start, end):
+        if chrom not in self.iv:
+            return False
+        starts, ends = self.iv[chrom]
+        i = bisect.bisect_right(starts, start) - 1
+        return i >= 0 and ends[i] >= end
 
 
 def iter_records(path, coding_genes, with_genic=True):
@@ -583,16 +698,35 @@ def main():
     p.add_argument("-ibd_segments", default="", help="hapibd_segments.py cohort.sib_ibd_segments.tsv (or NO_FILE)")
     p.add_argument("-gtf", required=True, help="gene model (protein-coding = transcripts with a CDS)")
     p.add_argument("-sv_match_dist", type=int, default=500)
+    p.add_argument("-exclude_intergenic", action="store_true",
+                   help="regulatory rule: skip non-genic variants whose snpEff effects are all intergenic "
+                        "(no gene within 5 kb); upstream / downstream and non-coding RNA variants are kept")
+    p.add_argument("-max_af", type=float, default=None,
+                   help="homozygous / regulatory rules: only variants with population AF (max of gnomAD NFE, "
+                        "1000G EUR) below this; unannotated = rare (default: no cap)")
+    p.add_argument("-max_af_compound_het", type=float, default=None,
+                   help="compound-het rule: only hets with population AF below this (default: -max_af)")
+    p.add_argument("-sample_gvcf", action="append", default=[],
+                   help="SAMPLE=gVCF (Clair3), per severe child: 'absent' needs a confident hom-ref call there")
+    p.add_argument("-absent_min_gq", type=float, default=20,
+                   help="GQ a gVCF hom-ref call needs to make a variant absent in the severe sib")
     p.add_argument("-primary_variants", default="",
                    help="chrom pos ref alt of the primary disease variant(s) (or NO_FILE): candidates "
                         "get cis / trans relative to the mild child's primary on the same chromosome")
     args = p.parse_args()
+    if args.max_af_compound_het is None:
+        args.max_af_compound_het = args.max_af
     args.primary_keys = load_primary(args.primary_variants)
 
     with open(args.family_json) as f:
         fam = json.load(f)
     # absolute paths: each family's outputs are written from inside <family>/
     vcfs = {s: os.path.abspath(v) for s, v in (x.split("=", 1) for x in args.sample_vcf)}
+    gvcfs = {s: os.path.abspath(v) for s, v in (x.split("=", 1) for x in (args.sample_gvcf or []))
+             if present(v)}
+    log("population AF cap: homozygous / regulatory < %s, compound-het hets < %s" % (
+        args.max_af if args.max_af is not None else "none",
+        args.max_af_compound_het if args.max_af_compound_het is not None else "none"))
     if present(args.ibd_segments):
         args.ibd_segments = os.path.abspath(args.ibd_segments)
 
@@ -625,6 +759,14 @@ def main():
     for family in sorted(discordant):
         severe = discordant[family]["severe"]
         sev_idx = {s: index_severe(s, vcfs[s], coding_genes, args.sv_match_dist) for s in severe}
+        ref_idx = {}
+        for s in severe:
+            if s in gvcfs:
+                ref_idx[s] = RefIndex(gvcfs[s], args.absent_min_gq)
+                log(f"{s}: gVCF {ref_idx[s].n_rec:,} records, {ref_idx[s].n_ref:,} hom-ref with GQ >= "
+                    f"{args.absent_min_gq:g} -> 'absent' needs one of these")
+            else:
+                log(f"WARNING {s}: no -sample_gvcf -- its no-calls count as absent")
         multi = len(severe) > 1
 
         def ibd_keys(s, multi=multi):
@@ -636,12 +778,12 @@ def main():
         try:
             # one mild child per family is expected; more are each run on their own
             for m in discordant[family]["mild"]:
-                run_mild(args, family, m, vcfs, severe, sev_idx, conc_idx, coding_genes, flanks, ibd_keys)
+                run_mild(args, family, m, vcfs, severe, sev_idx, conc_idx, coding_genes, flanks, ibd_keys, ref_idx)
         finally:
             os.chdir(top)
 
 
-def run_mild(args, family, m, vcfs, severe, sev_idx, conc_idx, coding_genes, flanks, ibd_keys):
+def run_mild(args, family, m, vcfs, severe, sev_idx, conc_idx, coding_genes, flanks, ibd_keys, ref_idx):
     counts = defaultdict(int)
     ibd_idx = load_ibd(args.ibd_segments, m, severe)
 
@@ -655,18 +797,31 @@ def run_mild(args, family, m, vcfs, severe, sev_idx, conc_idx, coding_genes, fla
     hom_genes = set()
     sev_basis = {}                    # idx -> {severe: hap_shared / hap_not_shared / call}
     primaries = []                    # the mild child's primary disease variant(s)
-    for r, _ in iter_records(vcfs[m], coding_genes):
+    for r, line in iter_records(vcfs[m], coding_genes):
         counts["mild_called_records"] += 1
         if small_key(r) in args.primary_keys:
             primaries.append(r)
         st = {s: sev_idx[s].find(r, "absent") for s in severe}
         st, basis = haplotype_status(r, st, ibd_idx, severe, counts)
+        # "absent" needs a confident hom-ref call in the severe sib's gVCF (small variants)
+        if not r.svtype:
+            for s in severe:
+                if st[s] == "absent" and s in ref_idx and not ref_idx[s].covers(
+                        r.chrom, r.pos, r.pos + max(len(r.ref), 1) - 1):
+                    st[s] = "unknown"
+                    counts["severe_absent_to_unknown_no_confident_ref"] += 1
         conc = conc_idx.find(r) if conc_idx is not None else frozenset()
         if r.genic:
             counts["genic_records"] += 1
             if r.zyg == "homo":
                 counts["genic_hom"] += 1
+                if not is_rare(r, args.max_af):
+                    counts["genic_hom_common"] += 1
+                    continue
                 if any(z == "homo" for z in st.values()):
+                    continue
+                if any(z == "unknown" for z in st.values()):
+                    counts["genic_hom_severe_unknown"] += 1
                     continue
                 if "homo" in conc:
                     counts["genic_hom_excluded_by_concordant"] += 1
@@ -677,11 +832,23 @@ def run_mild(args, family, m, vcfs, severe, sev_idx, conc_idx, coding_genes, fla
                     hom_genes.add(g)
             else:
                 counts["genic_het"] += 1
+                if not is_rare(r, args.max_af_compound_het):
+                    counts["genic_het_common"] += 1
+                    continue
                 for g in r.genic:
                     hets_by_gene[g].append(r)
         else:
             counts["regulatory_records"] += 1
+            if args.exclude_intergenic and is_intergenic(line):
+                counts["regulatory_intergenic_excluded"] += 1
+                continue
+            if not is_rare(r, args.max_af):
+                counts["regulatory_common"] += 1
+                continue
             if any(z == r.zyg for z in st.values()):
+                continue
+            if any(z == "unknown" for z in st.values()):
+                counts["regulatory_severe_unknown"] += 1
                 continue
             if r.zyg in conc:
                 counts["regulatory_excluded_by_concordant"] += 1
@@ -874,7 +1041,10 @@ def run_mild(args, family, m, vcfs, severe, sev_idx, conc_idx, coding_genes, fla
         out.write("family\tmild\tsevere\tstep\tcount\n")
         for k in ("mild_called_records", "genic_records", "genic_hom", "genic_hom_excluded_by_concordant",
                   "genic_hom_passing", "genic_het", "hets_absent_in_sibs_but_in_concordant",
-                  "regulatory_records", "regulatory_excluded_by_concordant", "regulatory_passing",
+                  "severe_absent_to_unknown_no_confident_ref", "genic_hom_common", "genic_hom_severe_unknown",
+                  "genic_het_common", "regulatory_common", "regulatory_severe_unknown",
+                  "regulatory_records", "regulatory_intergenic_excluded",
+                  "regulatory_excluded_by_concordant", "regulatory_passing",
                   "regulatory_no_flanking_gene",
                   "genes_homozygous", "genes_compound_het", "genes_regulatory", "passing_genes",
                   "mild_vcf_records", "gene_variant_rows") + tuple(f"gene_variants_{c}" for c in CARRIER_CLASSES):

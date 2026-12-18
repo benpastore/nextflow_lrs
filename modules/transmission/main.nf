@@ -1,4 +1,5 @@
-// Transmission HMM per family: inherited parental haplotype per child + parent of origin per ALT site
+// Transmission HMM per family (all children jointly, parent phase errors repaired): inherited parental
+// haplotype per child + parent of origin per ALT site + Mendelian error QC
 
 process TRANSMISSION_HMM {
 
@@ -15,6 +16,8 @@ process TRANSMISSION_HMM {
         tuple val(family), path("${family}.transmission_segments.tsv"), emit: segments_ch
         path("${family}.transmission_summary.tsv"), emit: summary_ch
         path("*.origin.tsv.gz"), emit: origin_ch
+        path("${family}.parent_phase_flips.tsv"), emit: phase_flips_ch     // repaired parent phase errors
+        path("${family}.mendelian_errors.tsv"), emit: mendelian_ch         // genotype QC per trio
         // IGV tracks: per child paternal / maternal haplotype, per sib pair same / different
         path("igv_${family}/*.bed"), emit: igv_bed_ch
 
@@ -38,6 +41,9 @@ process TRANSMISSION_HMM {
         -recomb_rate ${params.transmission_recomb_rate ?: 1e-8} \\
         -min_gq ${params.transmission_min_gq != null ? params.transmission_min_gq : 20} \\
         -min_segment_bp ${params.transmission_min_segment_bp != null ? params.transmission_min_segment_bp : 1000000} \\
+        -phase_error_rate ${params.transmission_phase_error_rate ?: 1e-8} \\
+        -min_segment_sites ${params.transmission_min_segment_sites != null ? params.transmission_min_segment_sites : 20} \\
+        -max_segment_mismatch ${params.transmission_max_segment_mismatch != null ? params.transmission_max_segment_mismatch : 0.25} \\
         -exclude_chroms ${params.hap_exclude_chroms ?: 'chrX,chrY,chrM'}
 
     python3 ${bed_script} -segments ${family}.transmission_segments.tsv -outdir igv_${family}

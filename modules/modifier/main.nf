@@ -7,8 +7,9 @@ process MODIFIER_VARIANTS {
     publishDir "${params.results}/10_modifier_analysis/variants/families", mode: params.publish_mode
 
     input:
-        val(sample_vcf_args)
+        val(sample_vcf_args)                    // -sample_vcf S=... (+ -sample_gvcf S=gvcf/... per severe child)
         path(vcfs)
+        path(gvcfs, stageAs: 'gvcf/*')          // severe children's Clair3 gVCFs (may be empty)
         path(family_json)
         path(ibd_segments, stageAs: 'ibd/*')    // cohort.sib_ibd_segments.tsv, or NO_FILE
         path(primary_variants, stageAs: 'primary/*')  // chrom pos ref alt, or NO_FILE
@@ -27,6 +28,10 @@ process MODIFIER_VARIANTS {
         path("*/*.modifier_summary.tsv"), emit: summary_ch
 
     script:
+    def af = params.modifier_max_af
+    def af_chet = params.modifier_max_af_compound_het
+    def af_args = ((af != null && af.toString() != '') ? "-max_af ${af}" : '') +
+                  ((af_chet != null && af_chet.toString() != '') ? " -max_af_compound_het ${af_chet}" : '')
     """
     #!/bin/bash
     set -euo pipefail
@@ -41,7 +46,9 @@ process MODIFIER_VARIANTS {
         -ibd_segments ${ibd_segments} \\
         -primary_variants ${primary_variants} \\
         -gtf ${gtf} \\
-        -sv_match_dist ${params.modifier_sv_match_dist}
+        -sv_match_dist ${params.modifier_sv_match_dist} ${params.modifier_exclude_intergenic ? '-exclude_intergenic' : ''} \\
+        ${af_args} \\
+        -absent_min_gq ${params.modifier_absent_min_gq ?: 0}
 
     # bgzip + tabix if they work in this container, else gzip
     use_bgzip=0

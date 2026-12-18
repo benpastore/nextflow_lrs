@@ -25,6 +25,17 @@ the gene from -gtf; for a repeat locus outside a gene, the locus itself):
 
 Linkage (sib_sharing.py cohort.discordant_linkage.tsv): the window's
 one-sided p for discordant pairs sharing less than 50% (both parents).
+Reported only -- it doesn't order the ranking (with a handful of discordant
+pairs its smallest possible p is ~0.06, so it can't separate genes).
+
+Gene-length correction (ranking): a long gene collects variant / repeat /
+CNV evidence by chance. Every gene of the GTF is put in one of -length_bins
+bins by genomic length (equal-count bins); for each pair and evidence type,
+rate = fraction of the bin's genes with that evidence. A gene's
+length_adjusted_score = sum over its (pair, evidence type) of -log10(rate):
+evidence that almost every gene of that length has scores ~0, evidence
+rare among genes of that length scores high. Ranking: n_families, then
+length_adjusted_score, then n_evidence_types.
 
 Outputs (-output_prefix cohort):
   cohort.modifier_evidence.tsv      one row per (family, mild, severe, gene) with any evidence
@@ -125,6 +136,8 @@ def main():
     ap.add_argument("-repeat_pairs", default="")
     ap.add_argument("-cnv_pairs", default="")
     ap.add_argument("-methylation", default="")
+    ap.add_argument("-length_bins", type=int, default=10,
+                    help="gene-length bins (equal-count) for the length-adjusted ranking score")
     ap.add_argument("-output_prefix", default="cohort")
     args = ap.parse_args()
 
@@ -136,9 +149,17 @@ def main():
         return "%s_%s" % (v.get("father"), v.get("mother")) if isinstance(v, dict) and v.get("father") else child
 
     _, loci = load_gtf(args.gtf)
-    gene_pos = {}
+    gene_pos, gene_len = {}, {}
     for g in loci:   # gene -> (chrom, centre); first locus wins for duplicated symbols
         gene_pos.setdefault(g.gene, (g.chrom, (g.start + g.end) // 2 + 1))
+        gene_len.setdefault(g.gene, g.end - g.start)
+    # equal-count length bins over every gene of the GTF
+    nb = max(1, args.length_bins)
+    by_len = sorted(gene_len, key=lambda x: gene_len[x])
+    gene_bin = {g: min(nb - 1, i * nb // len(by_len)) for i, g in enumerate(by_len)} if by_len else {}
+    bin_size = defaultdict(int)
+    for b in gene_bin.values():
+        bin_size[b] += 1
     sharing = Sharing(args.ibd_segments)
     linkage = Linkage(args.linkage)
 
@@ -185,11 +206,7 @@ def main():
     out_rows.sort(key=lambda r: (-r["n_evidence_types"], r["family"], r["gene"]))
     cols = ["family", "mild", "severe", "gene", "chrom", "pos", "n_evidence_types", "evidence_types",
             "variants", "repeat", "cnv", "methylation", "paternal_copy", "maternal_copy", "ibd",
-            "difference_inherited", "linkage_p"]
-    with open(pre + ".modifier_evidence.tsv", "w") as f:
-        w = csv.DictWriter(f, fieldnames=cols, delimiter="\t", lineterminator="\n")
-        w.writeheader()
-        w.writerows(out_rows)
+            "difference_inherited", "linkage_p", "length_adjusted_score"]
 
     # ---- per gene
     genes = defaultdict(lambda: {"fams": set(), "pairs": set(), "types": set(), "not_inh": 0, "inh": 0,
@@ -202,15 +219,46 @@ def main():
         g["not_inh"] += r["difference_inherited"] == "no"
         g["inh"] += r["difference_inherited"] == "yes"
         g["chrom"], g["pos"] = r["chrom"], r["pos"]
+    # ---- gene-length correction: per pair x evidence type x length bin, the share of genes with it
+    hits = defaultdict(int)          # (mild, severe, type, bin) -> genes
+    all_hits = defaultdict(int)      # (mild, severe, type) -> genes (any length)
+    for r in out_rows:
+        for t in r["evidence_types"].split(","):
+            all_hits[(r["mild"], r["severe"], t)] += 1
+            if r["gene"] in gene_bin:
+                hits[(r["mild"], r["severe"], t, gene_bin[r["gene"]])] += 1
+    n_genes = max(1, len(gene_bin))
+
+    def rate(m, s, t, gene):
+        if gene in gene_bin:
+            b = gene_bin[gene]
+            return (hits[(m, s, t, b)] + 0.5) / (bin_size[b] + 1.0)
+        return (all_hits[(m, s, t)] + 0.5) / (n_genes + 1.0)     # e.g. an intergenic repeat locus
+
+    score = defaultdict(float)
+    for r in out_rows:
+        for t in r["evidence_types"].split(","):
+            score[r["gene"]] += -math.log10(rate(r["mild"], r["severe"], t, r["gene"]))
+    for r in out_rows:
+        r["length_adjusted_score"] = "%.3f" % score[r["gene"]]
+    with open(pre + ".modifier_evidence.tsv", "w") as f:
+        w = csv.DictWriter(f, fieldnames=cols, delimiter="\t", lineterminator="\n")
+        w.writeheader()
+        w.writerows(out_rows)
+
     rank = []
     for gene, g in genes.items():
         p = linkage.at(g["chrom"], g["pos"] if g["pos"] != "." else None)
+        ln = gene_len.get(gene)
         rank.append([gene, g["chrom"], g["pos"], len(g["fams"]), len(g["pairs"]), len(g["types"]),
-                     ",".join(t for t in TYPES if t in g["types"]), g["inh"], g["not_inh"], p])
-    rank.sort(key=lambda x: (-x[3], -x[5], float(x[9]) if x[9] != "." else 2.0))
+                     ",".join(t for t in TYPES if t in g["types"]), g["inh"], g["not_inh"], p,
+                     ln if ln is not None else ".", gene_bin[gene] + 1 if gene in gene_bin else ".",
+                     "%.3f" % score[gene]])
+    rank.sort(key=lambda x: (-x[3], -float(x[12]), -x[5], x[0]))
     with open(pre + ".modifier_gene_ranking.tsv", "w") as f:
         f.write("gene\tchrom\tpos\tn_families\tn_pairs\tn_evidence_types\tevidence_types\t"
-                "n_pairs_difference_inherited\tn_pairs_difference_not_inherited\tlinkage_p\n")
+                "n_pairs_difference_inherited\tn_pairs_difference_not_inherited\tlinkage_p\t"
+                "gene_length\tlength_bin\tlength_adjusted_score\n")
         for x in rank:
             f.write("\t".join(str(v) for v in x) + "\n")
 

@@ -115,8 +115,21 @@ def effects_of(ann):
     return out
 
 
+def variant_class(ref, alt, info):
+    """SNV / indel / SV from REF, ALT and INFO (SVTYPE or a symbolic ALT = SV)."""
+    alts = alt.split(",")
+    if "SVTYPE=" in info or any(a.startswith("<") or "[" in a or "]" in a for a in alts):
+        return "SV"
+    if len(ref) == 1 and all(len(a) == 1 for a in alts):
+        return "SNV"
+    if any(abs(len(a) - len(ref)) >= 50 for a in alts):
+        return "SV"
+    return "indel"
+
+
 def candidate_regions(vcfs):
-    """[(mild, reason, region)] for every supporting variant in the mild VCFs."""
+    """One row per (supporting variant, rule) in the mild VCFs:
+    mild, reason, region, class (SNV / indel / SV), chrom, pos."""
     rows = []
     for path in vcfs:
         mild = S.sample_of(path)
@@ -127,10 +140,12 @@ def candidate_regions(vcfs):
                 x = line.split("\t", 8)
                 info = info_dict(x[7])
                 region = region_of(effects_of(info.get("ANN", "")))
+                cls = variant_class(x[3], x[4], x[7])
+                pos = int(x[1])
                 reasons = {r.split(":")[-1] for r in info.get("MOD_REASON", "").split(",") if r}
                 for r in reasons or {"."}:
-                    rows.append((mild, r, region))
-    return pd.DataFrame(rows, columns=["mild", "reason", "region"])
+                    rows.append((mild, r, region, cls, x[0], pos))
+    return pd.DataFrame(rows, columns=["mild", "reason", "region", "class", "chrom", "pos"])
 
 
 def background_regions(vcfs, max_records):
@@ -541,13 +556,15 @@ def fig_candidate_genes(R, F, passing, rec, rank, ev):
                         ys.append(i)
             ax.scatter(xs, ys, s=34, color=F.color(f), edgecolor=S.SURFACE, linewidth=1, zorder=3, label=F.label(f))
         for i, (_, r) in enumerate(top.iterrows()):
-            ax.text(len(EVIDENCE_TYPES) - 0.35, i, "%s fam., %s pair(s)" % (r["n_families"], r["n_pairs"]),
-                    va="center", fontsize=7, color=S.INK2)
+            lab = "%s fam., %s pair(s)" % (r["n_families"], r["n_pairs"])
+            if "length_adjusted_score" in r and str(r.get("gene_length", ".")) not in (".", "nan"):
+                lab += ", %.0f kb, score %.1f" % (float(r["gene_length"]) / 1e3, float(r["length_adjusted_score"]))
+            ax.text(len(EVIDENCE_TYPES) - 0.35, i, lab, va="center", fontsize=7, color=S.INK2)
         ax.set_yticks(range(len(top)))
         ax.set_yticklabels(top["gene"], fontsize=7)
         ax.set_xticks(range(len(EVIDENCE_TYPES)))
         ax.set_xticklabels(EVIDENCE_TYPES)
-        ax.set_xlim(-0.6, len(EVIDENCE_TYPES) + 0.9)
+        ax.set_xlim(-0.6, len(EVIDENCE_TYPES) + 1.6)
         ax.set_title("Top %d ranked genes: evidence per family" % len(top))
         ax.grid(axis="y", visible=False)
         ax.legend(loc="upper center", bbox_to_anchor=(0.4, -0.07), ncol=nf, fontsize=7)
@@ -684,14 +701,19 @@ def fig_ibd_genome(R, F, ev, ibd, fai):
                "different parent phase blocks).")
 
 
-def fig_regions(R, F, cand, bg):
+def fig_regions(R, F, cand, bg, cls=None):
     """Per family: candidate variants by region and rule (one panel each), then the
     region mix of every family side by side (and the genome-wide background with
-    --background)."""
+    --background). cls = one variant class only (e.g. 'SNV')."""
+    stem = "regions" if cls is None else "regions_%s" % cls.lower()
+    title = "Where the evidence lies" + ("" if cls is None else ": %ss only" % cls)
+    if cand is not None and cls is not None:
+        cand = cand[cand["class"] == cls]
     if cand is None or not len(cand):
         fig, ax = plt.subplots(figsize=(8, 4))
-        S.empty_note(ax, "no <mild>.mild.vcf files (supporting variants)")
-        R.save(fig, "regions", "Where the evidence lies")
+        S.empty_note(ax, "no <mild>.mild.vcf files (supporting variants)" if cls is None
+                     else "no %s among the supporting variants" % cls)
+        R.save(fig, stem, title)
         return
     cand = cand.copy()
     cand["fam"] = cand["mild"].map(F.of)
@@ -714,14 +736,16 @@ def fig_regions(R, F, cand, bg):
                         va="center", fontsize=7, color=S.INK2)
         ax.set_xlim(0, left.max() * 1.3 if len(left) and left.max() else 1)
         ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: "{:,.0f}".format(v)))
-        ax.set_xlabel("supporting variants (%s)" % ", ".join(sorted(c["mild"].unique())))
+        ax.set_xlabel("supporting %s (%s)" % ("variants" if cls is None else cls + "s",
+                                                  ", ".join(sorted(c["mild"].unique()))))
         ax.set_title("%s: region, by modifier rule" % F.label(f))
         ax.grid(axis="y", visible=False)
         ax.legend(loc="lower right", fontsize=7)
     axes[0].set_yticks(range(len(regions)))
     axes[0].set_yticklabels(regions)
     axes[0].invert_yaxis()
-    R.table(pd.DataFrame(rows, columns=["family", "region", "rule", "n_variants"]), "candidate_regions")
+    R.table(pd.DataFrame(rows, columns=["family", "region", "rule", "n_variants"]),
+            "candidate_regions" + ("" if cls is None else "_" + cls.lower()))
 
     ax = axes[-1]
     series, out = [], []
@@ -744,11 +768,124 @@ def fig_regions(R, F, cand, bg):
     ax.set_title("Region mix per family" + (" vs all variants" if bg else ""))
     ax.legend(loc="lower right", fontsize=7)
     R.table(pd.DataFrame([(k, f, reg, v) for k, f, s in out for reg, v in s.items()],
-                         columns=["set", "family", "region", "pct"]), "region_mix")
-    R.save(fig, "regions", "Where the evidence lies",
-           "One panel per family (colour = modifier rule); right: region mix with colour = family%s. Region = most "
-           "severe snpEff effect (SV gene/exon loss > CDS > splice > UTR > non-coding exon > intron > up/downstream > "
-           "intergenic)." % ("; hatched = every variant in the family's snpEff VCFs" if bg else ""))
+                         columns=["set", "family", "region", "pct"]),
+            "region_mix" + ("" if cls is None else "_" + cls.lower()))
+    what = ("SNVs only: single-base changes, from Clair3 (phased by LongPhase / WhatsHap). "
+            if cls == "SNV" else "%ss only. " % cls if cls else "")
+    R.save(fig, stem, title,
+           "%sOne panel per family (colour = modifier rule); right: region mix with colour = family%s. A variant "
+           "supporting two rules counts once per rule. Region = most severe snpEff effect (SV gene/exon loss > CDS > "
+           "splice > UTR > non-coding exon > intron > up/downstream > intergenic)."
+           % (what, "; hatched = every variant in the family's snpEff VCFs" if bg else ""))
+
+
+CLASS_ORDER = ["SNV", "indel", "SV"]
+CLASS_COLORS = {"SNV": S.SERIES[6], "indel": S.SERIES[2], "SV": S.SERIES[3]}
+
+
+def unique_candidates(cand):
+    """Each supporting variant once per mild child (rules collapsed)."""
+    return cand.drop_duplicates(["mild", "chrom", "pos", "class", "region"])
+
+
+def fig_variant_classes(R, F, cand):
+    """Per family: candidate variants by class (SNV / indel / SV) -- per region and per rule."""
+    if cand is None or not len(cand):
+        return
+    cand = cand.copy()
+    cand["fam"] = cand["mild"].map(F.of)
+    fams = family_rows(F, cand["fam"])
+    regions = [r for r in REGION_ORDER if r in set(cand["region"])]
+    fig, axes = plt.subplots(len(fams), 2, figsize=(14, 4.2 * len(fams)), squeeze=False,
+                             gridspec_kw={"width_ratios": [1.5, 1]})
+    fig.subplots_adjust(hspace=0.45, wspace=0.35)
+    rows = []
+    for (ax, ax2), f in zip(axes, fams):
+        c = cand[cand["fam"] == f]
+        u = unique_candidates(c)
+        t = pd.crosstab(u["region"], u["class"]).reindex(regions).fillna(0)
+        left = np.zeros(len(t))
+        for k in [k for k in CLASS_ORDER if k in t.columns]:
+            ax.barh(range(len(t)), t[k], left=left, color=CLASS_COLORS[k], height=0.6, label=k,
+                    edgecolor=S.SURFACE, linewidth=1)
+            left += t[k].values
+            rows += [(F.label(f), "region", reg, k, int(v)) for reg, v in zip(t.index, t[k])]
+        for i, v in enumerate(left):
+            ax.annotate("{:,.0f}".format(v), (v, i), xytext=(3, 0), textcoords="offset points",
+                        va="center", fontsize=7, color=S.INK2)
+        ax.set_yticks(range(len(regions)))
+        ax.set_yticklabels(regions)
+        ax.invert_yaxis()
+        ax.set_xlim(0, left.max() * 1.3 if len(left) and left.max() else 1)
+        ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: "{:,.0f}".format(v)))
+        ax.set_xlabel("supporting variants (%s; each once)" % ", ".join(sorted(c["mild"].unique())))
+        ax.set_title("%s: region, by variant class" % F.label(f))
+        ax.grid(axis="y", visible=False)
+        ax.legend(loc="lower right", fontsize=7)
+
+        t2 = pd.crosstab(c["reason"], c["class"])
+        rules = [r for r in REASONS if r in t2.index] + sorted(set(t2.index) - set(REASONS))
+        t2 = t2.reindex(rules).fillna(0)
+        series = [(k, t2[k].values, CLASS_COLORS[k], None) for k in CLASS_ORDER if k in t2.columns]
+        S.grouped_bars(ax2, [RULE_LABEL.get(r, r) for r in rules], series)
+        rows += [(F.label(f), "rule", r, k, int(t2.loc[r, k])) for r in rules for k in CLASS_ORDER if k in t2.columns]
+        ax2.set_yscale("log")
+        ax2.set_ylim(0.8, max(t2.values.max() * 60, 200))
+        ax2.set_ylabel("supporting variants (log)")
+        ax2.set_title("%s: variant class per rule" % F.label(f))
+        ax2.legend(loc="upper left", fontsize=7, ncol=3)
+    R.table(pd.DataFrame(rows, columns=["family", "by", "category", "class", "n_variants"]), "candidate_classes")
+    R.save(fig, "candidate_classes", "Candidate variants by class: SNV, indel, SV",
+           "SNV = single-base change and indel = small insertion/deletion (Clair3); SV = 50 bp or more (Sniffles2). "
+           "Left: where each class lies (each variant once per mild child). Right: how many support each modifier "
+           "rule (a variant supporting two rules counts in both). Colour = variant class; one row per family.")
+
+
+def fig_snv_genome(R, F, cand, fai, bin_mb=1):
+    """Candidate SNVs per Mb along the genome, families on shared axes (colour = family)."""
+    if cand is None or not len(cand):
+        return
+    snv = unique_candidates(cand[cand["class"] == "SNV"]).copy()
+    if not len(snv):
+        return
+    snv["fam"] = snv["mild"].map(F.of)
+    lengths = dict(fai) if fai else snv.groupby("chrom")["pos"].max().to_dict()
+    chroms = [c for c in S.AUTOSOMES + ["chrX", "chrY"] if c in lengths and c in set(snv["chrom"])]
+    fams = family_rows(F, snv["fam"])
+    width = bin_mb * 1e6
+    offs, x0 = {}, 0
+    for c in chroms:
+        offs[c] = x0
+        x0 += lengths[c]
+    fig, axes = plt.subplots(len(fams), 1, figsize=(15, 2.6 * len(fams) + 0.8), sharex=True, sharey=True,
+                             squeeze=False)
+    rows = []
+    for ax, f in zip(axes[:, 0], fams):
+        s = snv[snv["fam"] == f]
+        n_mild = max(s["mild"].nunique(), 1)
+        for c in chroms:
+            nb = int(lengths[c] // width) + 1
+            cnt = np.bincount((s.loc[s["chrom"] == c, "pos"].values // width).astype(int), minlength=nb)[:nb] / n_mild
+            xs = offs[c] + (np.arange(nb) + 0.5) * width
+            ax.bar(xs, cnt, width=width, color=F.color(f), linewidth=0)
+            rows += [(F.label(f), c, int(i * width), float(v)) for i, v in enumerate(cnt)]
+        for i, c in enumerate(chroms):
+            if i % 2:
+                ax.axvspan(offs[c], offs[c] + lengths[c], color="#f3f3f3", zorder=0, linewidth=0)
+        ax.set_ylabel("SNVs / Mb")
+        ax.set_title("%s: candidate SNVs per %d Mb (%s)" % (F.label(f), bin_mb,
+                     ", ".join(sorted(s["mild"].unique()))), loc="left")
+        ax.grid(axis="x", visible=False)
+        ax.margins(x=0)
+    ax = axes[-1, 0]
+    ax.set_xticks([offs[c] + lengths[c] / 2 for c in chroms])
+    ax.set_xticklabels([c.replace("chr", "") for c in chroms])
+    ax.set_xlabel("chromosome")
+    R.table(pd.DataFrame(rows, columns=["family", "chrom", "bin_start", "snvs_per_mild_child"]), "snv_genome")
+    R.save(fig, "snv_genome", "Candidate SNVs along the genome",
+           "Clair3 SNVs that support any modifier rule, counted per %d Mb bin (each SNV once; divided by the "
+           "family's number of mild children). Colour = family; grey bands mark alternate chromosomes. Peaks = "
+           "clusters of candidates; a flat profile tracking gene density means no locus stands out." % bin_mb)
 
 
 def fig_svs(R, F, svs, modvars):
@@ -937,6 +1074,9 @@ def main():
     fig_ibd(R, F, ev, poo, ibd)
     fig_ibd_genome(R, F, ev, ibd, read_fai(args.fai))
     fig_regions(R, F, cand, bg)
+    fig_variant_classes(R, F, cand)
+    fig_regions(R, F, cand, None, cls="SNV")
+    fig_snv_genome(R, F, cand, read_fai(args.fai))
     fig_svs(R, F, svs, modvars)
     n = R.close()
     S.log(TAG, "%d figures -> %s (modifier.pdf, png/, tables/)" % (n, out))

@@ -5,7 +5,7 @@ discordant-sib linkage scan across families.
 
 Input: every family's <family>.transmission_segments.tsv (transmission_hmm.py:
 which of each parent's two haplotypes each child carries, per parent phase
-block) and family.json (phenotype mild / severe; family = <father>_<mother>).
+block; segments with supported = 0 are skipped -- no sharing call there) and family.json (phenotype mild / severe; family = <father>_<mother>).
 
 1. Sharing, per discordant pair (mild x severe sib of the same parents), per
    parent: where both sibs' segments lie in the SAME parent phase block,
@@ -133,14 +133,21 @@ def main():
     parents = {c: (v.get("father"), v.get("mother")) for c, v in fam.items() if isinstance(v, dict)}
 
     segs = defaultdict(list)    # (child, role) -> [(chrom, ps, start, end, hap)]
+    n_unsupported = 0
     for path in args.segments:
         with open(path) as f:
             col = {h: i for i, h in enumerate(f.readline().rstrip("\n").split("\t"))}
             for line in f:
                 x = line.rstrip("\n").split("\t")
+                # transmission_hmm.py: supported = 0 -> the hap is a guess (too few / too
+                # discordant informative sites); no sharing call there (older files: all used)
+                if "supported" in col and x[col["supported"]] == "0":
+                    n_unsupported += 1
+                    continue
                 segs[(x[col["child"]], x[col["parent_role"]])].append(
                     (x[col["chrom"]], x[col["ps"]], int(x[col["start"]]), int(x[col["end"]]), x[col["hap"]]))
     children = sorted({c for c, _ in segs})
+    log(f"{n_unsupported:,} unsupported segment(s) skipped (no sharing call there)")
 
     pairs = []
     for m in children:

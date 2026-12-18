@@ -66,6 +66,7 @@ workflow modifier_analysis {
         ibd_segments     // cohort.sib_ibd_segments.tsv (sib_sharing.py), or NO_FILE
         primary_variants // chrom pos ref alt of the primary disease variant(s), or NO_FILE
         gtf              // gene model on the reference (protein-coding = has CDS)
+        gvcf             // tuple(childID, Clair3 gVCF): "absent in the severe sib" needs a confident hom-ref call
 
     main :
         // one cohort task; severe children of concordant families are extra controls
@@ -73,12 +74,21 @@ workflow modifier_analysis {
         child_ch = variant_vcf
             .filter { sid, vcf -> fam[sid] && fam[sid].phenotype in ['mild', 'severe'] }
             .toSortedList { a, b -> a[0] <=> b[0] }
-        sample_args = child_ch.map { kids -> kids.collect { sid, vcf -> "-sample_vcf ${sid}=${vcf.name}" }.join(' ') }
+        // severe children's gVCFs (staged under gvcf/); none when --modifier_absent_min_gq is 0
+        def use_gvcf = params.modifier_absent_min_gq != null && params.modifier_absent_min_gq.toString() != '' &&
+                       params.modifier_absent_min_gq.toString().toDouble() > 0
+        gvcf_ch = (use_gvcf ? gvcf : Channel.empty())
+            .filter { sid, g -> fam[sid] && fam[sid].phenotype == 'severe' }
+            .toSortedList { a, b -> a[0] <=> b[0] }
+        sample_args = child_ch.combine( gvcf_ch.map { [it] } ).map { kids, gv ->
+            (kids.collect { sid, vcf -> "-sample_vcf ${sid}=${vcf.name}" } +
+             gv.collect { sid, g -> "-sample_gvcf ${sid}=gvcf/${g.name}" }).join(' ') }
         vcf_files = child_ch.map { kids -> kids.collect { sid, vcf -> vcf } }
+        gvcf_files = gvcf_ch.map { gv -> gv.collect { sid, g -> g } }
 
         // NO_FILE = variant matching only
         MODIFIER_VARIANTS(
-            sample_args, vcf_files, family_json, ibd_segments, primary_variants, gtf,
+            sample_args, vcf_files, gvcf_files, family_json, ibd_segments, primary_variants, gtf,
             file("${params.bin}/_modifier_common.py"),
             file("${params.bin}/_cnv_repeat_common.py"),
             file("${params.bin}/modifier_variants.py")

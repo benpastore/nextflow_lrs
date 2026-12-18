@@ -56,6 +56,10 @@ def helpMessage() {
     Modifier search (<results>/10_modifier_analysis/variants; needs --run_trio_analysis + --run_snpeff):
     --run_modifier_analysis [bool]      Run it (default: true)
     --modifier_sv_match_dist [bp]       SVs of the same type within this distance match (500)
+    --modifier_exclude_intergenic [bool] regulatory rule skips variants with no gene within 5 kb (true)
+    --modifier_max_af [AF]              rules use only variants with population AF below this (0.3; '' = no cap)
+    --modifier_max_af_compound_het [AF] compound-het hets: AF cap ('' = same as --modifier_max_af)
+    --modifier_absent_min_gq [GQ]       'absent in severe' needs a gVCF hom-ref call with GQ >= this (20; 0 = off)
     --modifier_min_mild [int]           Mild children a gene must pass in for AlphaGenome / AlphaMissense (2)
     --modifier_candidate_max_af [float] AlphaGenome / AlphaMissense input only: drop variants with every
                                          annotated AF >= this (default "" = no filter)
@@ -374,7 +378,8 @@ workflow {
                     file(params.family_json), allele_frequency.out.af_vcf,
                     sib_ibd_ch,
                     params.primary_variants ? file(params.primary_variants, checkIfExists: true) : file("NO_FILE"),
-                    file(cmp_gtf_path, checkIfExists: true)
+                    file(cmp_gtf_path, checkIfExists: true),
+                    clair3.out.clair3_gvcf_ch          // (child, gVCF): confident "absent" in the severe sib
                 )
                 int_passing_ch  = modifier_analysis.out.passing_genes_ch
                 int_variants_ch = modifier_analysis.out.modifier_variants_ch

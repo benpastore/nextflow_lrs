@@ -368,7 +368,7 @@ def fig_origin(R, F, origin_files):
            "unknown with no source = both parents het or uncalled. One row of panels per family.")
 
 
-def fig_sharing(R, F, summ, link):
+def fig_sharing(R, F, summ, link, min_linkage_checks=10):
     fig, axes = plt.subplots(1, 2, figsize=(16, 4.8), gridspec_kw={"width_ratios": [1, 1.8]})
     ax = axes[0]
     if summ is None:
@@ -392,8 +392,15 @@ def fig_sharing(R, F, summ, link):
         R.table(summ.drop(columns=["fam"]), "sib_ibd_summary")
 
     ax = axes[1]
+    nchk = 0
+    if link is not None:
+        nchk = int(pd.to_numeric(link["n_pairs_total"], errors="coerce").max() or 0)
     if link is None:
         S.empty_note(ax, "no cohort.discordant_linkage.tsv")
+    elif nchk < min_linkage_checks:
+        S.empty_note(ax, "Linkage scan not shown: %d pair-parent checks, so the smallest possible p is %.2g.\n"
+                         "It needs >= %d (p <= %.1g) to separate any locus -- more discordant families."
+                     % (nchk, 0.5 ** nchk, min_linkage_checks, 0.5 ** min_linkage_checks))
     else:
         l = link[link["chrom"].isin(S.AUTOSOMES)].copy()
         l["p"] = pd.to_numeric(l["p_total"], errors="coerce")
@@ -421,6 +428,77 @@ def fig_sharing(R, F, summ, link):
            "Colour = family. The linkage scan pools every discordant pair by design (shades = alternate chromosomes).")
 
 
+GQ_BIN_ORDER = ["0-9", "10-19", "20-29", "30-39", ">=40"]
+
+
+def fig_genotype_qc(R, F, summ, mend):
+    """Mendelian error rate by GQ (per child) and parent phase errors the HMM repaired."""
+    has_pe = summ is not None and "n_parent_phase_errors" in summ.columns
+    if mend is None and not has_pe:
+        return
+    fig, axes = plt.subplots(1, 3, figsize=(16, 4.8), gridspec_kw={"width_ratios": [1, 1, 1]})
+    rows = []
+    for ax, cls in zip(axes[:2], ("SNV", "indel")):
+        if mend is None:
+            S.empty_note(ax, "no <family>.mendelian_errors.tsv (older run)")
+            continue
+        m = mend[mend["class"] == cls]
+        if not len(m):
+            S.empty_note(ax, "no %s sites" % cls)
+            continue
+        children = F.sort(m["child"].unique())
+        sc = F.sample_colors(children)
+        x = np.arange(len(GQ_BIN_ORDER))
+        for c in children:
+            d = m[m["child"] == c].set_index("gq_bin").reindex(GQ_BIN_ORDER)
+            pct = 100 * d["n_errors"] / d["n_sites"].replace(0, np.nan)
+            col, ls = sc.get(c, (S.NEUTRAL, "-"))
+            ax.plot(x, pct.values, color=col, linestyle=ls, marker="o", markersize=5, linewidth=2,
+                    label="%s (%s)" % (c, F.label(F.of(c))))
+            tot = 100.0 * d["n_errors"].sum() / max(d["n_sites"].sum(), 1)
+            rows.append((c, F.label(F.of(c)), cls, round(tot, 3)))
+        ax.set_xticks(x)
+        ax.set_xticklabels(GQ_BIN_ORDER)
+        ax.set_xlabel("lowest GQ of the trio")
+        ax.set_ylabel("Mendelian errors (% of sites)")
+        top = (100 * m["n_errors"] / m["n_sites"].replace(0, np.nan)).max()
+        ax.set_ylim(0, (top if top == top and top > 0 else 1) * 1.3)
+        ax.set_title("Mendelian errors: %ss" % cls)
+        ax.legend(fontsize=7)
+    if rows:
+        R.table(pd.DataFrame(rows, columns=["child", "family", "class", "mendelian_error_pct"]), "mendelian_errors")
+    ax = axes[2]
+    if not has_pe:
+        S.empty_note(ax, "no repaired phase errors in the summary (older run)")
+    else:
+        a = autosomal(summ)
+        # per parent: the same number is written on every child's row -- take one child
+        one = a.drop_duplicates(["parent_role", "parent", "chrom"])
+        pe = one.groupby(["parent_role", "parent"])["n_parent_phase_errors"].sum().reset_index()
+        pe["fam"] = pe["parent"].map(F.of)
+        pe = pe.iloc[np.argsort([F.index(f) for f in pe["fam"]], kind="stable")]
+        for i, (_, r) in enumerate(pe.iterrows()):
+            mat = r["parent_role"] == "mother"
+            ax.barh(i, r["n_parent_phase_errors"], height=0.6, color=F.light(r["fam"]) if mat else F.color(r["fam"]),
+                    hatch=S.HATCH if mat else None, edgecolor=S.SURFACE)
+            ax.annotate("{:,.0f}".format(r["n_parent_phase_errors"]), (r["n_parent_phase_errors"], i), xytext=(3, 0),
+                        textcoords="offset points", va="center", fontsize=7, color=S.INK2)
+        ax.set_yticks(range(len(pe)))
+        ax.set_yticklabels(["%s (%s)" % (p, "father" if r == "father" else "mother")
+                            for p, r in zip(pe["parent"], pe["parent_role"])])
+        ax.invert_yaxis()
+        ax.set_xlabel("phase errors repaired (autosomes)")
+        ax.set_title("Parent phase errors found by the joint HMM")
+        ax.grid(axis="y", visible=False)
+        ax.set_xlim(0, max(pe["n_parent_phase_errors"].max() * 1.25, 1))
+        R.table(pe.drop(columns=["fam"]), "parent_phase_errors")
+    R.save(fig, "genotype_qc", "Genotype and phasing QC",
+           "Mendelian error = the child's genotype can't come from the parents' genotypes (true de novo ~70 per "
+           "genome, so nearly all are genotype errors); it should be well under 1% at high GQ. Colour = family "
+           "(shades / line styles = children). Right: points where every child switched at once, read as a "
+           "parent phase error and repaired (solid = father, hatched = mother).")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("results", help="pipeline results directory (--results)")
@@ -429,6 +507,8 @@ def main():
     ap.add_argument("--shared-window", type=float, default=1e6, help="bp; sib switches this close count as shared")
     ap.add_argument("--skip-origin", action="store_true", help="skip reading the (large) <child>.origin.tsv.gz files")
     ap.add_argument("--family-json", help="the pipeline's family JSON (default: families from 07_haplotypes)")
+    ap.add_argument("--min-linkage-checks", type=int, default=10,
+                    help="draw the linkage scan only with at least this many pair-parent checks (p floor 0.5^n)")
     args = ap.parse_args()
 
     H = os.path.join(args.results, "07_haplotypes")
@@ -465,7 +545,10 @@ def main():
             fig_origin(R, F, of)
     shp = os.path.join(H, "sharing", "cohort.sib_ibd_summary.tsv")
     lkp = os.path.join(H, "sharing", "cohort.discordant_linkage.tsv")
-    fig_sharing(R, F, read([shp]) if os.path.exists(shp) else None, read([lkp]) if os.path.exists(lkp) else None)
+    fig_sharing(R, F, read([shp]) if os.path.exists(shp) else None, read([lkp]) if os.path.exists(lkp) else None,
+                args.min_linkage_checks)
+    mend = read(S.find(H, "transmission/*.mendelian_errors.tsv"))
+    fig_genotype_qc(R, F, summ, mend)
     n = R.close()
     S.log(TAG, "%d figures -> %s (haplotypes.pdf, png/, tables/)" % (n, out))
 
