@@ -167,8 +167,8 @@ def idxstats(bam):
 
 # ------------------------------------------------------------------ figures
 
-def fig_read_summary(R, st, ns):
-    samples = sorted(set(st["sample"]) if st is not None else set(ns))
+def fig_read_summary(R, F, st, ns):
+    samples = F.sort(set(st["sample"]) if st is not None else set(ns))
     df = pd.DataFrame({"sample": samples})
     if st is not None:
         df = df.merge(st, on="sample", how="left")
@@ -186,7 +186,7 @@ def fig_read_summary(R, st, ns):
     y = np.arange(len(df))
     for ax, (col, lab, div, fmt) in zip(axes, panels):
         v = df[col] / div if col in df else pd.Series(np.nan, index=df.index)
-        bars = ax.barh(y, v.fillna(0), color=S.SERIES[0], height=0.62)
+        bars = ax.barh(y, v.fillna(0), color=[F.color(F.of(s)) for s in df["sample"]], height=0.62)
         S.bar_end_labels(ax, bars, fmt=fmt, horizontal=True)
         ax.set_title(lab, fontsize=9)
         ax.grid(axis="y", visible=False)
@@ -194,21 +194,27 @@ def fig_read_summary(R, st, ns):
     axes[0].set_yticks(y)
     axes[0].set_yticklabels(df["sample"])
     axes[0].invert_yaxis()
+    axes[-1].legend(handles=F.handles(F.present(samples)), loc="upper left", bbox_to_anchor=(1.02, 1.0))
+    df.insert(1, "family", [F.label(F.of(s)) for s in df["sample"]])
     R.table(df, "read_summary")
     R.save(fig, "read_summary", "Reads per sample",
            "Raw reads after dorado trim, before HERRO. Depth = bases / genome size (before mapping).")
     return df
 
 
-def fig_n50_vs_q(R, df):
+def fig_n50_vs_q(R, F, df):
     fig, ax = plt.subplots(figsize=(7.5, 5.5))
     d = df.dropna(subset=["N50", "mean_qual"])
     if not len(d):
         S.empty_note(ax, "needs read_length stats and NanoStats")
     else:
-        size = 30 + 250 * (d["bases"] / d["bases"].max()) if "bases" in d else 60
-        ax.scatter(d["N50"] / 1e3, d["mean_qual"], s=size, color=S.SERIES[0], edgecolor=S.SURFACE,
-                   linewidth=2, zorder=3)
+        size = 30 + 250 * (d["bases"] / d["bases"].max()) if "bases" in d else pd.Series(60, index=d.index)
+        fams = d["sample"].map(F.of)
+        for f in F.present(d["sample"]):
+            k = fams == f
+            ax.scatter(d.loc[k, "N50"] / 1e3, d.loc[k, "mean_qual"], s=size[k], color=F.color(f), edgecolor=S.SURFACE,
+                       linewidth=2, zorder=3, label=F.label(f))
+        lg = ax.legend(loc="best", markerscale=0.6)
         for _, r in d.iterrows():
             ax.annotate(r["sample"], (r["N50"] / 1e3, r["mean_qual"]), xytext=(6, 4), textcoords="offset points",
                         fontsize=8, color=S.INK)
@@ -218,26 +224,27 @@ def fig_n50_vs_q(R, df):
     R.save(fig, "n50_vs_quality", "Read length vs quality")
 
 
-def fig_length_dist(R, counts, st):
+def fig_length_dist(R, F, counts, st):
     fig, axes = plt.subplots(1, 2, figsize=(15, 5))
     if not counts:
         for a in axes:
             S.empty_note(a, "no read_length counts tables")
         R.save(fig, "length_distribution", "Read length distributions")
         return
-    cmap = S.color_map(sorted(counts))
-    for s in sorted(counts):
+    cmap = F.sample_colors(counts)
+    for s in F.sort(counts):
+        col, ls = cmap[s]
         c = counts[s].sort_values("length")
         L, n = c["length"].values, c["n_reads"].values
         bases = L * n
         cum = 1 - (np.cumsum(bases) - bases) / bases.sum()        # share of bases in reads >= L
-        axes[0].plot(L, cum * 100, color=cmap[s], linewidth=2, label=s)
+        axes[0].plot(L, cum * 100, color=col, linestyle=ls, linewidth=2, label="%s (%s)" % (s, F.label(F.of(s))))
         n50 = _n50(L, n)
-        axes[0].scatter([n50], [np.interp(n50, L, cum * 100)], s=40, color=cmap[s], edgecolor=S.SURFACE,
+        axes[0].scatter([n50], [np.interp(n50, L, cum * 100)], s=40, color=col, edgecolor=S.SURFACE,
                         linewidth=1.5, zorder=3)
         bins = np.logspace(np.log10(max(L.min(), 50)), np.log10(L.max() + 1), 80)
         h, _ = np.histogram(L, bins=bins, weights=bases)
-        axes[1].step(bins[:-1], h / h.sum() * 100, where="post", color=cmap[s], linewidth=1.6, label=s)
+        axes[1].step(bins[:-1], h / h.sum() * 100, where="post", color=col, linestyle=ls, linewidth=1.6, label=s)
     for ax in axes:
         ax.set_xscale("log")
         ax.set_xlabel("read length (bp)")
@@ -248,7 +255,8 @@ def fig_length_dist(R, counts, st):
     axes[1].set_ylabel("% of bases")
     axes[1].set_title("Base-weighted length distribution")
     R.save(fig, "length_distribution", "Read length distributions",
-           "Every read (00_qc/read_length counts). The N50 is where each curve crosses 50%.")
+           "Every read (00_qc/read_length counts). The N50 is where each curve crosses 50%. "
+           "Colour = family (shades and line styles tell its samples apart).")
 
 
 def _n50(L, n):
@@ -258,17 +266,18 @@ def _n50(L, n):
     return L[order][np.searchsorted(cum, bases.sum() / 2)]
 
 
-def fig_length_vs_q(R, reads, n50s):
-    samples = sorted(reads)
+def fig_length_vs_q(R, F, reads, n50s):
+    samples = F.sort(reads)
     if not samples:
         return
     ncol = min(4, len(samples))
     nrow = int(math.ceil(len(samples) / float(ncol)))
     fig, axes = plt.subplots(nrow, ncol, figsize=(4.2 * ncol, 3.6 * nrow), squeeze=False, sharex=True, sharey=True)
     from matplotlib.colors import LinearSegmentedColormap
-    cmap = LinearSegmentedColormap.from_list("seq", ["#f3f8fe"] + S.SEQ)
     rows = []
     for ax, s in zip(axes.flat, samples):
+        f = F.of(s)
+        cmap = LinearSegmentedColormap.from_list("fam", [S.lighten(F.color(f), 0.92), F.color(f), S.INK])
         d = reads[s].dropna()
         d = d[d["length"] > 0]
         if not len(d):
@@ -276,10 +285,10 @@ def fig_length_vs_q(R, reads, n50s):
             continue
         ax.hexbin(np.log10(d["length"]), d["meanQ"], gridsize=45, cmap=cmap, mincnt=1, linewidths=0)
         if s in n50s and not np.isnan(n50s[s]):
-            ax.axvline(np.log10(n50s[s]), color=S.SERIES[1], linewidth=1.5)
+            ax.axvline(np.log10(n50s[s]), color=S.INK, linewidth=1.2, linestyle="--")
             ax.annotate("N50 %s" % fmt_len(n50s[s]), (np.log10(n50s[s]), ax.get_ylim()[1]), xytext=(3, -10),
                         textcoords="offset points", fontsize=7, color=S.INK2)
-        ax.set_title("%s (%s reads)" % (s, "{:,}".format(len(d))), fontsize=8)
+        ax.set_title("%s: %s (%s reads)" % (F.label(f), s, "{:,}".format(len(d))), fontsize=8)
         ax.grid(False)
         rows.append((s, len(d), d["length"].median(), d["meanQ"].median(), np.corrcoef(np.log10(d["length"]), d["meanQ"])[0, 1]))
     for ax in axes.flat[len(samples):]:
@@ -293,12 +302,13 @@ def fig_length_vs_q(R, reads, n50s):
     R.table(pd.DataFrame(rows, columns=["sample", "reads_sampled", "median_length", "median_meanQ",
                                         "corr_log10length_Q"]), "length_vs_quality")
     R.save(fig, "length_vs_quality", "Per-read length vs quality",
-           "Sampled from the start of each raw FASTQ (not random). Darker = more reads.")
+           "Sampled from the start of each raw FASTQ (not random). Darker = more reads; colour = family; dashed = N50.")
 
 
-def fig_mapping(R, aln):
+def fig_mapping(R, F, aln):
     rows = []
-    for s, d in sorted(aln.items()):
+    for s in F.sort(aln):
+        d = aln[s]
         n = len(d)
         prim = d[d["kind"] == "primary"]
         reads = n - (d["kind"] == "supplementary").sum()
@@ -316,21 +326,27 @@ def fig_mapping(R, aln):
                              gridspec_kw={"width_ratios": [1, 1.6, 1]})
     y = np.arange(len(df))
     ax = axes[0]
-    bars = ax.barh(y, df["pct_mapped"], color=S.SERIES[0], height=0.62)
+    fcol = [F.color(F.of(s)) for s in df["sample"]]
+    bars = ax.barh(y, df["pct_mapped"], color=fcol, height=0.62)
     S.bar_end_labels(ax, bars, fmt="{:.1f}%", horizontal=True)
     ax.set_xlim(0, 112)
     ax.set_title("Reads mapped (%)", fontsize=9)
     ax = axes[1]
     left = np.zeros(len(df))
+    # MAPQ class = shade of the family colour (lightest = MAPQ 0, darkest = MAPQ 60)
+    from matplotlib.patches import Patch
+    amounts = [0.75, 0.5, 0.25, 0.0]
     for k, (lab, _, _) in enumerate(MAPQ_BINS):
-        ax.barh(y, df[lab], left=left, color=S.SEQ[[0, 1, 3, 4][k]], height=0.62, label=lab,
-                edgecolor=S.SURFACE, linewidth=1)
+        cols = [S.lighten(c, amounts[k]) for c in fcol]
+        ax.barh(y, df[lab], left=left, color=cols, height=0.62, edgecolor=S.SURFACE, linewidth=1)
         left += df[lab].values
     ax.set_xlim(0, 100)
     ax.set_title("MAPQ of primary alignments (%)", fontsize=9)
-    ax.legend(ncol=4, loc="upper center", bbox_to_anchor=(0.5, -0.08 - 0.6 / max(len(df), 1)), fontsize=7)
+    ax.legend(handles=[Patch(facecolor=S.lighten(S.INK2, a), label=lab) for a, (lab, _, _) in zip(amounts, MAPQ_BINS)],
+              ncol=4, loc="upper center", bbox_to_anchor=(0.5, -0.08 - 0.6 / max(len(df), 1)), fontsize=7,
+              title="shade of the family colour", title_fontsize=7)
     ax = axes[2]
-    bars = ax.barh(y, df["supplementary_per_100_mapped"], color=S.SERIES[0], height=0.62)
+    bars = ax.barh(y, df["supplementary_per_100_mapped"], color=fcol, height=0.62)
     S.bar_end_labels(ax, bars, fmt="{:.1f}", horizontal=True)
     ax.set_xlim(0, max(df["supplementary_per_100_mapped"].max() * 1.3, 1))
     ax.set_title("Supplementary per 100 mapped reads", fontsize=9)
@@ -339,14 +355,16 @@ def fig_mapping(R, aln):
     axes[0].set_yticks(y)
     axes[0].set_yticklabels(df["sample"])
     axes[0].invert_yaxis()
+    axes[-1].legend(handles=F.handles(F.present(df["sample"])), loc="upper left", bbox_to_anchor=(1.02, 1.0))
+    df.insert(1, "family", [F.label(F.of(s)) for s in df["sample"]])
     R.table(df, "mapping")
     R.save(fig, "mapping", "minimap2 mapping",
            "HERRO-corrected reads, random subsample of each BAM. Supplementary alignments = split reads "
            "(SVs, chimeras).")
 
 
-def fig_identity(R, aln):
-    samples = sorted(aln)
+def fig_identity(R, F, aln):
+    samples = F.sort(aln)
     fig, axes = plt.subplots(1, 2, figsize=(15, 0.4 * len(samples) + 2.4), sharey=True)
     y = np.arange(len(samples))
     for ax, col, lab in ((axes[0], "identity", "alignment identity (%, 1 - NM / aligned columns)"),
@@ -356,24 +374,35 @@ def fig_identity(R, aln):
                         medianprops={"color": S.INK, "linewidth": 1.5},
                         boxprops={"facecolor": S.SEQ[0], "edgecolor": S.SEQ[3], "linewidth": 1},
                         whiskerprops={"color": S.SEQ[3]}, capprops={"color": S.SEQ[3]})
+        for i, s in enumerate(samples):
+            c = F.color(F.of(s))
+            bp["boxes"][i].set_facecolor(S.lighten(c, 0.55))
+            bp["boxes"][i].set_edgecolor(c)
+            for part in ("whiskers", "caps"):
+                for k in (2 * i, 2 * i + 1):
+                    bp[part][k].set_color(c)
         for i, d in enumerate(data):
             if len(d):
-                ax.annotate("%.2f" % np.median(d), (np.median(d), i), xytext=(0, 9), textcoords="offset points",
-                            ha="center", fontsize=7, color=S.INK2)
+                # median value right of the upper whisker, clear of the box
+                xr = bp["whiskers"][2 * i + 1].get_xdata()[1]
+                ax.annotate("median %.2f" % np.median(d), (xr, i), xytext=(4, 0), textcoords="offset points",
+                            ha="left", va="center", fontsize=7, color=S.INK2)
         ax.set_xlabel(lab)
         ax.grid(axis="y", visible=False)
     axes[0].set_yticks(y)
     axes[0].set_yticklabels(samples)
     axes[0].invert_yaxis()
     axes[0].set_title("Identity to the reference")
+    axes[1].legend(handles=F.handles(F.present(samples)), loc="upper left", bbox_to_anchor=(1.02, 1.0))
     axes[1].set_title("How much of each read aligns")
     R.save(fig, "identity", "Alignment quality",
            "Primary alignments. Identity includes real variants (~0.1%), so HERRO reads should sit near 99.5-99.9%.")
 
 
-def fig_idxstats(R, idx):
+def fig_idxstats(R, F, idx):
     rows = []
-    for s, d in sorted(idx.items()):
+    for s in F.sort(idx):
+        d = idx[s]
         d = d[d["length"] > 0].copy()
         d["per_mb"] = d["mapped"] / (d["length"] / 1e6)
         auto = d[d["chrom"].isin(S.AUTOSOMES)]["per_mb"].median()
@@ -383,6 +412,7 @@ def fig_idxstats(R, idx):
     df = pd.DataFrame(rows, columns=["sample", "chrom", "relative_depth"])
     keep = [c for c in S.AUTOSOMES + ["chrX", "chrY", "chrM"] if c in set(df["chrom"])]
     t = df[df["chrom"].isin(keep)].pivot(index="sample", columns="chrom", values="relative_depth").reindex(columns=keep)
+    t = t.reindex(F.sort(t.index))
     t_plot = t.drop(columns=[c for c in ("chrM",) if c in t.columns])
     fig, ax = plt.subplots(figsize=(15, 0.42 * len(t) + 1.8))
     from matplotlib.colors import LinearSegmentedColormap
@@ -397,14 +427,16 @@ def fig_idxstats(R, idx):
     ax.set_yticks(range(len(t_plot)))
     ax.set_yticklabels(t_plot.index)
     ax.grid(False)
-    ax.grid(False)
+    S.family_strip(ax, F, list(t_plot.index))
+    ax.legend(handles=F.handles(F.present(t_plot.index)), loc="upper left", bbox_to_anchor=(0, -0.12),
+              ncol=len(F.ids) + 1, fontsize=7)
     cb = fig.colorbar(im, ax=ax, fraction=0.02, pad=0.01)
     cb.set_label("reads per Mb / autosomal median")
     cb.outline.set_visible(False)
     R.table(t.reset_index(), "relative_depth_per_chrom")
     R.save(fig, "chrom_depth", "Relative depth per chromosome",
            "samtools idxstats on the full BAM (reads, not bases). Expect ~1 for autosomes; chrX ~0.5 and chrY > 0 "
-           "in males, chrX ~1 and chrY ~0 in females.")
+           "in males, chrX ~1 and chrY ~0 in females. Square left of each row = family.")
 
 
 def main():
@@ -416,23 +448,25 @@ def main():
                     help="fraction of the (10%%) BAM's records to sample for alignment stats")
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--skip-alignment", action="store_true")
+    ap.add_argument("--family-json", help="the pipeline's family JSON (default: families from 07_haplotypes)")
     args = ap.parse_args()
 
     res = args.results
     out = args.outdir or os.path.join(res, "summary_plots", "qc")
     S.setup()
     R = S.Report(out, "qc")
+    F = S.load_families(res, args.family_json)
 
     st, ns, counts = read_length_stats(res), nanostats(res), length_counts(res)
     S.log(TAG, "read_length stats: %d samples, NanoStats: %d, length counts: %d" % (
         len(st) if st is not None else 0, len(ns), len(counts)))
     if st is not None or ns:
-        df = fig_read_summary(R, st, ns)
-        fig_n50_vs_q(R, df)
+        df = fig_read_summary(R, F, st, ns)
+        fig_n50_vs_q(R, F, df)
         n50s = dict(zip(df["sample"], df["N50"])) if "N50" in df else {}
     else:
         n50s = {}
-    fig_length_dist(R, counts, st)
+    fig_length_dist(R, F, counts, st)
 
     if args.reads:
         fq = {}
@@ -442,7 +476,7 @@ def main():
         for s, p in sorted(fq.items()):
             reads[s] = sample_reads(p, args.reads)
             S.log(TAG, "sampled %d reads from %s" % (len(reads[s]), os.path.basename(p)))
-        fig_length_vs_q(R, reads, n50s)
+        fig_length_vs_q(R, F, reads, n50s)
 
     if not args.skip_alignment:
         if not shutil.which("samtools"):
@@ -456,9 +490,9 @@ def main():
                 idx[s] = idxstats(full)
                 S.log(TAG, "%s: %d alignment records sampled from %s" % (s, len(aln[s]), os.path.basename(sb)))
             if aln:
-                fig_mapping(R, aln)
-                fig_identity(R, aln)
-                fig_idxstats(R, idx)
+                fig_mapping(R, F, aln)
+                fig_identity(R, F, aln)
+                fig_idxstats(R, F, idx)
             else:
                 S.log(TAG, "no 05_alignment/minimap2/*.minimap2.sorted.bam")
     n = R.close()

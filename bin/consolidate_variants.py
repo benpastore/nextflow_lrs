@@ -63,6 +63,7 @@ def parse_caller_arg(arg):
 
 SVTYPE_RE = re.compile(r"(?:^|;)SVTYPE=([^;]+)")
 END_RE = re.compile(r"(?:^|;)END=(-?[0-9]+)")
+SVLEN_RE = re.compile(r"(?:^|;)SVLEN=(-?[0-9.]+)")
 # SV phase: in this pipeline the SV VCF is LONGPHASE_SV's phased SV output,
 # which carries phased GT + FORMAT/PS (read first, below). Fallback for older
 # inputs -- Sniffles --phase writes its phase-block id to INFO/PHASE instead:
@@ -126,6 +127,8 @@ def parse_vcf(path, caller):
             svtype = m.group(1) if m else None
             m = END_RE.search(info)
             end = int(m.group(1)) if m else None
+            m = SVLEN_RE.search(info)
+            svlen = int(float(m.group(1))) if m else None
 
             alt_alleles = [a for a in alt.split(",") if a not in (".", "")]
             multiallelic = len(alt_alleles) > 1
@@ -144,6 +147,7 @@ def parse_vcf(path, caller):
                         "ps": ps,
                         "svtype": svtype,
                         "end": end,
+                        "svlen": svlen,
                     }
                 )
     return records
@@ -406,6 +410,7 @@ def build_sites(all_records, merge_dist):
     for cluster in cluster_svs(sv, merge_dist):
         members = cluster["members"]
         ends = [m["end"] for m in members if m["end"] is not None]
+        svlens = [m.get("svlen") for m in members if m.get("svlen") is not None]
         sites.append(
             {
                 "chrom": cluster["chrom"],
@@ -414,6 +419,8 @@ def build_sites(all_records, merge_dist):
                 "alt": f"<{cluster['svtype'] or 'SV'}>",
                 "svtype": cluster["svtype"],
                 "end": max(ends) if ends else None,
+                # the supporting call with the largest |SVLEN| (sign kept: DEL negative)
+                "svlen": max(svlens, key=abs) if svlens else None,
                 "members": members,
             }
         )
@@ -483,6 +490,7 @@ def write_master_vcf(output_path, sample, callers, caller_type, sites, origin=No
         )
         out.write('##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Type of structural variant">\n')
         out.write('##INFO=<ID=END,Number=1,Type=Integer,Description="End position of the variant (SV clusters: max END across supporting callers)">\n')
+        out.write('##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="SV length from the supporting callers (largest |SVLEN|; insertions have END = POS, so this is their size)">\n')
         out.write('##INFO=<ID=NUM_CALLERS,Number=1,Type=Integer,Description="Number of variant callers that detected this variant">\n')
         out.write('##INFO=<ID=CALLERS,Number=.,Type=String,Description="Names of variant callers that detected this variant">\n')
         out.write('##INFO=<ID=NUM_ALIGNMENT_CALLERS,Number=1,Type=Integer,Description="Number of alignment-based callers that detected this variant">\n')
@@ -523,6 +531,8 @@ def write_master_vcf(output_path, sample, callers, caller_type, sites, origin=No
                 info_fields.insert(0, f"SVTYPE={site['svtype']}")
                 if site["end"] is not None:
                     info_fields.insert(1, f"END={site['end']}")
+                if site.get("svlen") is not None:
+                    info_fields.insert(2 if site["end"] is not None else 1, f"SVLEN={site['svlen']}")
             if origin is not None:
                 o, src, de_novo = origin.site(site, calls)
                 info_fields.append(f"ORIGIN={o}")

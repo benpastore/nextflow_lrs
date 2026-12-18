@@ -21,6 +21,8 @@ Reads (each optional -- a missing file leaves its panel with a note):
 
 Figures (PNG each + one PDF; the numbers behind each in tables/):
   1  evidence overview: (pair, gene) rows per evidence type, and type combinations
+  Families stay apart everywhere: colour = family on shared axes (shades for
+  several pairs in one family), else one panel per family.
   2  variants / copy number / repeats, per mild x severe pair
      + CNV scatter: mild CN (y) vs severe CN (x) per pair, differing genes highlighted
   3  candidate genes: passing genes per mild child, recurrence (1 / 2 / ... mild
@@ -30,7 +32,8 @@ Figures (PNG each + one PDF; the numbers behind each in tables/):
   6  genomic region of the candidate variants (CDS / splice / UTR / intron /
      up-downstream / intergenic ...), per modifier rule; with --background,
      against every variant in the snpEff VCFs
-  7  SVs: per-sample type counts, sizes, parent of origin, and SVs among candidates
+  7  SVs per family: per-sample type counts, parent of origin, SVs among candidates;
+     SV sizes per type with one line per family
 
     plot_modifier_summary.py <results_dir> -o <results_dir>/summary_plots/modifier
 """
@@ -48,6 +51,8 @@ from _plotstyle import plt
 TAG = "plot_modifier_summary"
 EVIDENCE_TYPES = ["variants", "repeat", "cnv", "methylation"]
 REASONS = ["homozygous", "compound_het", "regulatory"]
+RULE_LABEL = {"homozygous": "homozygous", "compound_het": "compound\nhet", "regulatory": "regulatory",
+              "any rule": "any rule"}
 REGION_ORDER = ["SV: gene / exon loss", "CDS", "splice", "UTR", "exon (non-coding)", "intron",
                 "up / downstream", "intergenic", "other"]
 SV_TYPES = ["DEL", "INS", "DUP", "INV", "BND"]
@@ -173,162 +178,227 @@ def read_svs(vcfs):
                         size = max(len(x[4]) - len(x[3]), 0)
                     elif info.get("END", "").lstrip("-").isdigit():
                         size = abs(int(info["END"]) - pos)
+                    if size <= 1:
+                        size = np.nan        # e.g. a symbolic <INS> with END = POS and no SVLEN
                 rows.append((s, x[0], pos, t, size, info.get("ORIGIN", "."),
                              "DE_NOVO" in info, info.get("NUM_CALLERS", ".")))
     return pd.DataFrame(rows, columns=["sample", "chrom", "pos", "svtype", "size", "origin", "de_novo", "n_callers"])
 
 
+
+
+# ------------------------------------------------------------------ family helpers
+#
+# Families never share a colour: on a shared axis each family (and each of its
+# mild x severe pairs, in shades of the family colour) gets its own colour; when
+# colour encodes something else (rule, IBD state, SV type), one panel per family.
+
+def pairs_of(F, df, mild="mild", severe="severe", family="family"):
+    """[(family, mild, severe)] in family order."""
+    if df is None or not len(df):
+        return []
+    fams = df[family] if family in df.columns else df[mild].map(F.of)
+    out = sorted({(f if f in F.ids else F.of(m), m, s) for f, m, s in zip(fams, df[mild], df[severe])},
+                 key=lambda t: (F.index(t[0]), t[1], t[2]))
+    return out
+
+
+def pair_colors(F, pairs):
+    """{(mild, severe): colour}: the family colour, in shades when a family has several pairs."""
+    out = {}
+    for f in dict.fromkeys(p[0] for p in pairs):
+        ps = [p for p in pairs if p[0] == f]
+        for p, c in zip(ps, S.shades(F.color(f), len(ps))):
+            out[(p[1], p[2])] = c
+    return out
+
+
+def pair_label(F, p, sep=" vs "):
+    return "%s: %s%s%s" % (F.label(p[0]), p[1], sep, p[2])
+
+
+def family_rows(F, fams):
+    return [f for f in F.ids + [S.UNASSIGNED] if f in set(fams)]
+
+
 # ------------------------------------------------------------------ figures
 
-def fig_evidence_overview(R, ev):
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), gridspec_kw={"width_ratios": [1.2, 1]})
-    ax = axes[0]
+def fig_evidence_overview(R, F, ev):
+    fig, axes = plt.subplots(1, 2, figsize=(14, 4.8), gridspec_kw={"width_ratios": [1.1, 1]})
+    fig.subplots_adjust(wspace=0.45)
     if ev is None:
-        S.empty_note(ax, "no cohort.modifier_evidence.tsv")
+        S.empty_note(axes[0], "no cohort.modifier_evidence.tsv")
         S.empty_note(axes[1], "")
         R.save(fig, "evidence_overview", "Modifier evidence overview")
         return
-    ev = ev.copy()
-    ev["pair"] = ev["mild"] + " vs " + ev["severe"]
-    pairs = sorted(ev["pair"].unique())
-    cmap = S.color_map(pairs)
-    tab = pd.DataFrame({p: [ev[(ev["pair"] == p) & ev["evidence_types"].str.contains(t)].shape[0]
-                            for t in EVIDENCE_TYPES] for p in pairs}, index=EVIDENCE_TYPES)
-    w = 0.8 / max(len(pairs), 1)
-    x = np.arange(len(EVIDENCE_TYPES))
-    for i, p in enumerate(pairs):
-        bars = ax.bar(x + i * w - 0.4 + w / 2, tab[p], width=w * 0.92, color=cmap[p], label=p)
-        S.bar_end_labels(ax, bars)
-    ax.set_xticks(x)
-    ax.set_xticklabels(EVIDENCE_TYPES)
-    ax.set_ylabel("genes with evidence (per pair)")
+    pairs = pairs_of(F, ev)
+    pc = pair_colors(F, pairs)
+    ax = axes[0]
+    series, rows = [], []
+    for p in pairs:
+        e = ev[(ev["mild"] == p[1]) & (ev["severe"] == p[2])]
+        vals = [int(e["evidence_types"].fillna("").str.contains(t).sum()) for t in EVIDENCE_TYPES]
+        series.append((pair_label(F, p), vals, pc[(p[1], p[2])], None))
+        rows += [(F.label(p[0]), p[1], p[2], t, v) for t, v in zip(EVIDENCE_TYPES, vals)]
+    S.grouped_bars(ax, EVIDENCE_TYPES, series)
+    ax.set_ylabel("genes with evidence")
     ax.set_title("Genes with each evidence type")
-    ax.legend(loc="upper right")
-    out = tab.reset_index().rename(columns={"index": "evidence_type"})
+    ax.set_ylim(0, ax.get_ylim()[1] * 1.12)
+    ax.legend(loc="upper right", fontsize=7)
 
     ax = axes[1]
-    combo = ev["evidence_types"].value_counts().sort_values()
-    bars = ax.barh(range(len(combo)), combo.values, color=S.SERIES[0], height=0.7)
-    ax.set_yticks(range(len(combo)))
-    ax.set_yticklabels([c.replace(",", " + ") for c in combo.index])
-    ax.set_xlabel("(pair, gene) rows")
+    combos = ev["evidence_types"].fillna("").value_counts().index.tolist()[::-1]
+    series = []
+    for p in pairs:
+        e = ev[(ev["mild"] == p[1]) & (ev["severe"] == p[2])]
+        vc = e["evidence_types"].fillna("").value_counts()
+        series.append((pair_label(F, p), [int(vc.get(c, 0)) for c in combos], pc[(p[1], p[2])], None))
+    S.grouped_bars(ax, [c.replace(",", " + ") for c in combos], series, horizontal=True)
+    ax.set_xlabel("genes")
     ax.set_title("Evidence type combinations")
-    S.bar_end_labels(ax, bars, horizontal=True)
-    ax.grid(axis="y", visible=False)
-    R.table(out, "evidence_by_type")
-    R.table(combo.rename_axis("evidence_types").reset_index(name="n_pair_gene_rows"), "evidence_combinations")
+    ax.set_xlim(0, ax.get_xlim()[1] * 1.15)
+    R.table(pd.DataFrame(rows, columns=["family", "mild", "severe", "evidence_type", "n_genes"]), "evidence_by_type")
     R.save(fig, "evidence_overview", "Modifier evidence overview",
-           "Each (mild, severe, gene) row counts once per evidence type it carries.")
+           "Each (mild, severe, gene) row counts once per evidence type it carries. Colour = family.")
 
 
-def fig_variants_cnv_repeats(R, passing, cnv, rep, meth):
-    fig, axes = plt.subplots(2, 3, figsize=(17, 9))
-    fig.subplots_adjust(wspace=0.55, hspace=0.4)
-    # passing genes per mild child by rule
+def fig_variants_cnv_repeats(R, F, passing, cnv, rep, meth):
+    fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+    fig.subplots_adjust(wspace=0.4, hspace=0.5)
+
+    # passing genes per rule, one bar per mild x severe pair
     ax = axes[0, 0]
     if passing is None:
         S.empty_note(ax, "no cohort.passing_genes.tsv")
     else:
-        milds = sorted(passing["mild"].unique())
-        cmap = S.color_map(REASONS)
-        x = np.arange(len(milds))
-        w = 0.8 / len(REASONS)
-        rows = []
-        for i, r in enumerate(REASONS):
-            vals = [passing[(passing["mild"] == m) & passing["reasons"].fillna("").str.contains(r)].shape[0] for m in milds]
-            rows += [(m, r, v) for m, v in zip(milds, vals)]
-            bars = ax.bar(x + i * w - 0.4 + w / 2, vals, width=w * 0.92, color=cmap[r], label=r)
-            S.bar_end_labels(ax, bars)
-        ax.set_xticks(x)
-        ax.set_xticklabels(milds)
+        pairs = pairs_of(F, passing)
+        pc = pair_colors(F, pairs)
+        rows, series = [], []
+        for p in pairs:
+            d = passing[(passing["mild"] == p[1]) & (passing["severe"] == p[2])]
+            vals = [int(d["reasons"].fillna("").str.contains(r).sum()) for r in REASONS]
+            series.append((pair_label(F, p), vals, pc[(p[1], p[2])], None))
+            rows += [(F.label(p[0]), p[1], r, v) for r, v in zip(REASONS, vals)]
+        S.grouped_bars(ax, [RULE_LABEL[r] for r in REASONS], series)
         ax.set_ylabel("passing genes")
         ax.set_title("Small variants + SVs: passing genes per rule")
-        ax.set_ylim(0, ax.get_ylim()[1] * 1.22)
-        ax.legend(ncol=3, loc="upper center", fontsize=7)
-        R.table(pd.DataFrame(rows, columns=["mild", "rule", "n_genes"]), "passing_genes_by_rule")
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.15)
+        ax.legend(loc="upper left", fontsize=7)
+        R.table(pd.DataFrame(rows, columns=["family", "mild", "rule", "n_genes"]), "passing_genes_by_rule")
 
-    # CNV: direction per pair, delta CN
-    for ax, df, col, what, stem in ((axes[0, 1], cnv, "DELTA_CN", "Copy number (Spectre)", "cnv"),
-                                     (axes[1, 1], rep, "DELTA_COPIES", "Repeats (Straglr)", "repeat")):
+    # direction of the differences, one bar per pair
+    for ax, df, what, unit, stem in ((axes[0, 1], cnv, "Copy number (Spectre)", "genes", "cnv"),
+                                     (axes[1, 1], rep, "Repeats (Straglr)", "loci", "repeat")):
         if df is None:
             S.empty_note(ax, "no %s mild vs severe table" % stem)
             continue
-        df = df.copy()
-        df["pair"] = df["MILD_SAMPLE"] + " vs " + df["SEVERE_SAMPLE"]
-        tab = pd.crosstab(df["pair"], df["DIRECTION"])
-        cmap = S.color_map(sorted(tab.columns))
-        left = np.zeros(len(tab))
-        for d in tab.columns:
-            ax.barh(range(len(tab)), tab[d], left=left, color=cmap[d], height=0.6, label=d,
-                    edgecolor=S.SURFACE, linewidth=1)
-            left += tab[d].values
-        for i, v in enumerate(left):
-            ax.annotate("{:,.0f}".format(v), (v, i), xytext=(3, 0), textcoords="offset points",
-                        va="center", fontsize=7, color=S.INK2)
-        ax.set_yticks(range(len(tab)))
-        ax.set_yticklabels([t.replace(" vs ", "\nvs ") for t in tab.index])
-        ax.set_xlabel("genes" if stem == "cnv" else "loci")
-        ax.set_xlim(0, left.max() * 1.15 if len(left) else 1)
+        pairs = pairs_of(F, df, "MILD_SAMPLE", "SEVERE_SAMPLE")
+        pc = pair_colors(F, pairs)
+        dirs = sorted(df["DIRECTION"].dropna().unique())
+        series, rows = [], []
+        for p in pairs:
+            d = df[(df["MILD_SAMPLE"] == p[1]) & (df["SEVERE_SAMPLE"] == p[2])]
+            vals = [int((d["DIRECTION"] == k).sum()) for k in dirs]
+            series.append((pair_label(F, p), vals, pc[(p[1], p[2])], None))
+            rows += [(F.label(p[0]), p[1], p[2], k, v) for k, v in zip(dirs, vals)]
+        S.grouped_bars(ax, [k.replace("_", " ") for k in dirs], series, horizontal=True)
+        ax.set_xlabel(unit)
+        ax.set_xlim(0, ax.get_xlim()[1] * 1.15)
         ax.set_title("%s: mild vs severe differences" % what)
-        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.17), ncol=len(tab.columns), fontsize=7)
-        ax.grid(axis="y", visible=False)
-        R.table(tab.reset_index(), "%s_direction_by_pair" % stem)
+        ax.invert_yaxis()
+        R.table(pd.DataFrame(rows, columns=["family", "mild", "severe", "direction", "n"]), "%s_direction_by_pair" % stem)
 
-    for ax, df, col, xl, stem in ((axes[0, 2], cnv, "DELTA_CN", "mild CN - severe CN", "cnv"),
-                                   (axes[1, 2], rep, "DELTA_COPIES", "mild - severe repeat copies", "repeat")):
-        if df is None:
-            S.empty_note(ax, "no data")
-            continue
-        v = num(df[col]).dropna()
-        if stem == "cnv":
-            vc = v.value_counts().sort_index()
-            bars = ax.bar(vc.index, vc.values, width=0.7, color=S.SERIES[0])
-            S.bar_end_labels(ax, bars)
-            ax.set_xticks(vc.index.astype(int))
-            ax.set_ylabel("genes (per pair)")
-        else:
-            lim = max(np.percentile(np.abs(v), 99), 1) if len(v) else 1
-            ax.hist(np.clip(v, -lim, lim), bins=60, color=S.SERIES[0], edgecolor=S.SURFACE, linewidth=0.5)
-            ax.set_ylabel("loci (per pair)")
-            ax.set_yscale("log")
-            if (np.abs(v) > lim).any():
-                xl += "\n(values beyond +/-%.0f, the 99th percentile, piled at the edges)" % lim
-        ax.axvline(0, color=S.AXIS, linewidth=1)
-        ax.set_xlabel(xl)
-        ax.set_title(("Copy number" if stem == "cnv" else "Repeat length") + " difference", loc="left")
-
-    # repeats by genomic feature
-    ax = axes[1, 0]
-    if rep is None or "feature" not in rep.columns:
-        if meth is not None:
-            vc = meth["meth_flag"].fillna(".").str.split(";").explode().value_counts().sort_values()
-            ax.barh(range(len(vc)), vc.values, color=S.SERIES[0], height=0.6)
-            ax.set_yticks(range(len(vc)))
-            ax.set_yticklabels(vc.index)
-            ax.set_title("Promoter methylation flags")
-        else:
-            S.empty_note(ax, "no repeat feature annotation")
+    # size of the differences, per pair
+    ax = axes[0, 2]
+    if cnv is None:
+        S.empty_note(ax, "no data")
     else:
-        vc = rep["feature"].replace("", np.nan).fillna("intergenic").value_counts().sort_values()
-        bars = ax.barh(range(len(vc)), vc.values, color=S.SERIES[0], height=0.6)
-        S.bar_end_labels(ax, bars, horizontal=True)
-        ax.set_yticks(range(len(vc)))
-        ax.set_yticklabels(vc.index)
-        ax.set_xlabel("differing repeat loci (all pairs)")
+        pairs = pairs_of(F, cnv, "MILD_SAMPLE", "SEVERE_SAMPLE")
+        pc = pair_colors(F, pairs)
+        v = num(cnv["DELTA_CN"])
+        ks = sorted(int(k) for k in v.dropna().unique())
+        series = []
+        for p in pairs:
+            d = num(cnv.loc[(cnv["MILD_SAMPLE"] == p[1]) & (cnv["SEVERE_SAMPLE"] == p[2]), "DELTA_CN"])
+            series.append((pair_label(F, p), [int((d == k).sum()) for k in ks], pc[(p[1], p[2])], None))
+        S.grouped_bars(ax, [("%+d" % k) for k in ks], series, labels=len(ks) * len(series) <= 24)
+        ax.set_xlabel("mild CN - severe CN")
+        ax.set_ylabel("genes")
+        ax.set_title("Copy number difference")
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.3)
+        ax.legend(loc="upper left", fontsize=7)
+        R.table(pd.DataFrame([(F.label(p[0]), p[1], p[2], k, s[1][i]) for p, s in zip(pairs, series)
+                              for i, k in enumerate(ks)], columns=["family", "mild", "severe", "delta_cn", "n_genes"]),
+                "cnv_delta_by_pair")
+
+    ax = axes[1, 2]
+    if rep is None:
+        S.empty_note(ax, "no data")
+    else:
+        pairs = pairs_of(F, rep, "MILD_SAMPLE", "SEVERE_SAMPLE")
+        pc = pair_colors(F, pairs)
+        v = num(rep["DELTA_COPIES"]).dropna()
+        lim = max(np.percentile(np.abs(v), 99), 1) if len(v) else 1
+        bins = np.linspace(-lim, lim, 61)
+        xl = "mild - severe repeat copies"
+        for p in pairs:
+            d = num(rep.loc[(rep["MILD_SAMPLE"] == p[1]) & (rep["SEVERE_SAMPLE"] == p[2]), "DELTA_COPIES"]).dropna()
+            ax.hist(np.clip(d, -lim, lim), bins=bins, histtype="step", linewidth=1.8, color=pc[(p[1], p[2])],
+                    label="%s (n=%d)" % (pair_label(F, p), len(d)))
+        if (np.abs(v) > lim).any():
+            xl += "\n(beyond +/-%.0f, the 99th percentile, piled at the edges)" % lim
+        ax.axvline(0, color=S.AXIS, linewidth=1)
+        ax.set_yscale("log")
+        ax.set_ylim(top=ax.get_ylim()[1] * 30)
+        ax.set_ylabel("loci")
+        ax.set_xlabel(xl)
+        ax.set_title("Repeat length difference")
+        ax.legend(loc="upper left", fontsize=7)
+
+    # where the differing repeat loci are (or methylation flags), per pair
+    ax = axes[1, 0]
+    if rep is not None and "feature" in rep.columns:
+        r = rep.copy()
+        r["feature"] = r["feature"].replace("", np.nan).fillna("intergenic")
+        feats = r["feature"].value_counts().index.tolist()
+        pairs = pairs_of(F, r, "MILD_SAMPLE", "SEVERE_SAMPLE")
+        pc = pair_colors(F, pairs)
+        series, rows = [], []
+        for p in pairs:
+            vc = r[(r["MILD_SAMPLE"] == p[1]) & (r["SEVERE_SAMPLE"] == p[2])]["feature"].value_counts()
+            series.append((pair_label(F, p), [int(vc.get(k, 0)) for k in feats], pc[(p[1], p[2])], None))
+            rows += [(F.label(p[0]), p[1], p[2], k, int(vc.get(k, 0))) for k in feats]
+        S.grouped_bars(ax, feats, series, horizontal=True)
+        ax.invert_yaxis()
+        ax.set_xlabel("differing repeat loci")
+        ax.set_xlim(0, ax.get_xlim()[1] * 1.15)
         ax.set_title("Repeats: where the differing loci are")
-        ax.grid(axis="y", visible=False)
-        R.table(vc.rename_axis("feature").reset_index(name="n_loci"), "repeat_feature")
-    note = "Methylation: %s flagged (pair, gene) rows." % (len(meth) if meth is not None else "no")
+        R.table(pd.DataFrame(rows, columns=["family", "mild", "severe", "feature", "n_loci"]), "repeat_feature")
+    elif meth is not None and "meth_flag" in meth.columns:
+        m = meth.copy()
+        m["flag"] = m["meth_flag"].fillna(".")
+        m = m.assign(flag=m["flag"].str.split(";")).explode("flag")
+        flags = m["flag"].value_counts().index.tolist()
+        mild_col = "mild" if "mild" in m.columns else m.columns[0]
+        fams = family_rows(F, m[mild_col].map(F.of))
+        series = [(F.label(f), [int(((m[mild_col].map(F.of) == f) & (m["flag"] == k)).sum()) for k in flags],
+                   F.color(f), None) for f in fams]
+        S.grouped_bars(ax, flags, series, horizontal=True)
+        ax.set_title("Promoter methylation flags")
+    else:
+        S.empty_note(ax, "no repeat feature annotation")
+    note = "Colour = family (shades = several pairs in one family). Methylation: %s." % (
+        "%d flagged (pair, gene) rows" % len(meth) if meth is not None else "not run")
     R.save(fig, "variants_cnv_repeats", "Variants, copy number and repeats", note)
 
 
-def fig_cnv_scatter(R, cnv, gene_cn, max_labels):
-    """Mild CN (y) vs severe CN (x) per pair: every gene with CN != 2 in a child
-    (cohort.cnv_gene_cn.tsv) in grey, the genes that differ (cohort.cnv_mild_vs_severe.tsv)
-    coloured by direction. Integer CNs are jittered; each cell carries its gene count."""
-    if cnv is None and gene_cn is None:
+def fig_cnv_scatter(R, F, cnv, gene_cn, max_labels):
+    """Mild CN (y) vs severe CN (x), one panel per pair: every gene with CN != 2 in
+    a child (cohort.cnv_gene_cn.tsv) in grey, the genes that differ
+    (cohort.cnv_mild_vs_severe.tsv) by direction. One family per panel."""
+    if cnv is None:
         return
-    pairs = sorted(set(zip(cnv["MILD_SAMPLE"], cnv["SEVERE_SAMPLE"]))) if cnv is not None else []
+    pairs = pairs_of(F, cnv, "MILD_SAMPLE", "SEVERE_SAMPLE")
     if not pairs:
         return
     cols = {}
@@ -337,12 +407,13 @@ def fig_cnv_scatter(R, cnv, gene_cn, max_labels):
             cols[c.split(":")[0]] = c
     ncol = min(3, len(pairs))
     nrow = int(np.ceil(len(pairs) / float(ncol)))
-    fig, axes = plt.subplots(nrow, ncol, figsize=(5.6 * ncol, 5.2 * nrow), squeeze=False)
-    dcol = {"mild_higher": S.SERIES[0], "mild_lower": S.SERIES[1]}
-    dlab = {"mild_higher": "mild CN higher", "mild_lower": "mild CN lower"}
+    fig, axes = plt.subplots(nrow, ncol, figsize=(5.8 * ncol, 5.6 * nrow), squeeze=False)
     rng = np.random.RandomState(0)
     out = []
-    for ax, (m, sv) in zip(axes.flat, pairs):
+    for ax, (f, m, sv) in zip(axes.flat, pairs):
+        # mild higher = family colour circles, mild lower = black triangles (one family per panel)
+        dcol = {"mild_higher": F.color(f), "mild_lower": S.INK}
+        dlab = {"mild_higher": "mild CN higher", "mild_lower": "mild CN lower"}
         diff = cnv[(cnv["MILD_SAMPLE"] == m) & (cnv["SEVERE_SAMPLE"] == sv)].copy()
         diff["x"], diff["y"] = num(diff["SEVERE_CN"]), num(diff["MILD_CN"])
         pts = [diff[["GENE", "x", "y", "DIRECTION"]]]
@@ -357,14 +428,16 @@ def fig_cnv_scatter(R, cnv, gene_cn, max_labels):
         d["jy"] = d["y"] + rng.uniform(-0.25, 0.25, len(d))
         same = d[d["DIRECTION"] == "same"]
         ax.scatter(same["jx"], same["jy"], s=9, color=S.NEUTRAL, edgecolor="none", label="same CN (n=%d)" % len(same))
-        for k in ("mild_higher", "mild_lower"):
+        for k, mk in (("mild_higher", "o"), ("mild_lower", "v")):
             t = d[d["DIRECTION"] == k]
-            ax.scatter(t["jx"], t["jy"], s=16, color=dcol[k], edgecolor=S.SURFACE, linewidth=0.5,
+            ax.scatter(t["jx"], t["jy"], s=18, marker=mk, color=dcol[k], edgecolor=S.SURFACE, linewidth=0.5,
                        label="%s (n=%d)" % (dlab[k], len(t)), zorder=3)
         hi = int(max(d["x"].max(), d["y"].max(), 3)) if len(d) else 3
         ax.plot([-0.5, hi + 0.5], [-0.5, hi + 0.5], color=S.AXIS, linewidth=1, linestyle="--", zorder=1)
         for (x, y), n in d.groupby(["x", "y"]).size().items():
-            ax.annotate("n=%d" % n, (x + 0.42, y - 0.42), fontsize=6.5, color=S.INK2, ha="right", va="bottom")
+            ax.annotate("n=%d" % n, (x + 0.48, y + 0.30), fontsize=6.5, color=S.INK2, ha="right", va="bottom",
+                        bbox=dict(boxstyle="square,pad=0.1", facecolor=S.SURFACE, edgecolor="none", alpha=0.8),
+                        zorder=4)
         lab = d[d["DIRECTION"] != "same"]
         if 0 < len(lab) <= max_labels:
             for _, r in lab.iterrows():
@@ -377,89 +450,110 @@ def fig_cnv_scatter(R, cnv, gene_cn, max_labels):
         ax.set_aspect("equal")
         ax.set_xlabel("%s (severe) copy number" % sv)
         ax.set_ylabel("%s (mild) copy number" % m)
-        ax.set_title("%s vs %s" % (m, sv))
+        ax.set_title("%s: %s vs %s" % (F.label(f), m, sv))
         ax.legend(loc="upper left", fontsize=7)
         d.insert(0, "pair", "%s vs %s" % (m, sv))
-        out.append(d[["pair", "GENE", "x", "y", "DIRECTION"]].rename(columns={"x": "severe_CN", "y": "mild_CN"}))
+        d.insert(0, "family", F.label(f))
+        out.append(d[["family", "pair", "GENE", "x", "y", "DIRECTION"]].rename(
+            columns={"x": "severe_CN", "y": "mild_CN"}))
     for ax in axes.flat[len(pairs):]:
         ax.set_visible(False)
     R.table(pd.concat(out, ignore_index=True), "cnv_mild_vs_severe_points")
     R.save(fig, "cnv_scatter", "Copy number: mild vs severe sib",
-           "Genes with CN != 2 in any child (Spectre). Points jittered around whole-number CNs; the number in each "
-           "cell is its gene count. Above the diagonal = mild has more copies.")
+           "Genes with CN != 2 in any child (Spectre). One panel per mild x severe pair (one family each). Points "
+           "jittered around whole-number CNs; the number in each cell is its gene count. Above the diagonal = mild "
+           "has more copies (family colour, circles); below = mild has fewer (black, triangles).")
 
 
-def fig_candidate_genes(R, passing, rec, rank):
-    fig, axes = plt.subplots(1, 3, figsize=(16, 5.5), gridspec_kw={"width_ratios": [1, 1, 1.4]})
+def fig_candidate_genes(R, F, passing, rec, rank, ev):
+    fig, axes = plt.subplots(1, 3, figsize=(18, 6.2), gridspec_kw={"width_ratios": [1.1, 1, 1.5]})
+    fig.subplots_adjust(wspace=0.38)
+
+    # passing genes: in one family only (per family) or in >= 2 families
     ax = axes[0]
-    if rec is None:
-        S.empty_note(ax, "no cohort.gene_recurrence.tsv")
+    if passing is None:
+        S.empty_note(ax, "no cohort.passing_genes.tsv")
     else:
-        rec = rec.copy()
-        rec["n_mild"] = num(rec["n_mild"]).astype(int)
-        ks = sorted(rec["n_mild"].unique())
-        cmap = S.color_map(REASONS)
-        x = np.arange(len(ks))
-        w = 0.8 / (len(REASONS) + 1)
-        tot = [int((rec["n_mild"] == k).sum()) for k in ks]
-        bars = ax.bar(x - 0.4 + w / 2, tot, width=w * 0.92, color=S.INK2, label="any rule")
-        S.bar_end_labels(ax, bars)
-        rows = [(k, "any", t) for k, t in zip(ks, tot)]
-        for i, r in enumerate(REASONS):
-            c = "n_mild_" + r
-            vals = [int(((rec["n_mild"] == k) & (num(rec[c]) > 0)).sum()) if c in rec else 0 for k in ks]
-            rows += [(k, r, v) for k, v in zip(ks, vals)]
-            bars = ax.bar(x - 0.4 + (i + 1.5) * w, vals, width=w * 0.92, color=cmap[r], label=r)
-            S.bar_end_labels(ax, bars)
-        ax.set_xticks(x)
-        ax.set_xticklabels(["%d mild child%s" % (k, "" if k == 1 else "ren") for k in ks])
+        p = passing.copy()
+        p["fam"] = [f if f in F.ids else F.of(m) for f, m in zip(p.get("family", p["mild"]), p["mild"])]
+        cats = ["any rule"] + REASONS
+        fams = family_rows(F, p["fam"])
+        rows = []
+        counts = {f: [] for f in fams}
+        shared = []
+        for c in cats:
+            sub = p if c == "any rule" else p[p["reasons"].fillna("").str.contains(c)]
+            gf = sub.groupby("gene")["fam"].agg(lambda s: frozenset(s))
+            for f in fams:
+                counts[f].append(int(sum(1 for v in gf if v == frozenset([f]))))
+            shared.append(int(sum(1 for v in gf if len(v) > 1)))
+            rows += [(c, F.label(f), counts[f][-1]) for f in fams] + [(c, ">= 2 families", shared[-1])]
+        series = [("%s only" % F.label(f), counts[f], F.color(f), None) for f in fams]
+        if len(fams) > 1:
+            series.append((">= 2 families", shared, S.INK2, None))
+        S.grouped_bars(ax, [RULE_LABEL.get(c, c) for c in cats], series)
         ax.set_ylabel("candidate genes")
-        ax.set_title("Candidate genes by number of mild children")
-        ax.legend()
-        R.table(pd.DataFrame(rows, columns=["n_mild_children", "rule", "n_genes"]), "gene_recurrence")
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.15)
+        ax.set_title("Candidate genes: one family or shared")
+        ax.legend(loc="upper left", fontsize=7)
+        R.table(pd.DataFrame(rows, columns=["rule", "families", "n_genes"]), "gene_recurrence")
 
+    # genes by number of evidence types, per pair
     ax = axes[1]
-    if rank is None:
-        S.empty_note(ax, "no cohort.modifier_gene_ranking.tsv")
+    if ev is None:
+        S.empty_note(ax, "no cohort.modifier_evidence.tsv")
     else:
-        t = pd.crosstab(num(rank["n_evidence_types"]).astype(int), num(rank["n_pairs"]).astype(int))
-        im = ax.imshow(t.values, cmap=_seq_cmap(), aspect="auto", origin="lower")
-        for (i, j), v in np.ndenumerate(t.values):
-            ax.text(j, i, "{:,}".format(v), ha="center", va="center", fontsize=8,
-                    color="#ffffff" if v > t.values.max() * 0.5 else S.INK)
-        ax.set_xticks(range(t.shape[1]))
-        ax.set_xticklabels(t.columns)
-        ax.set_yticks(range(t.shape[0]))
-        ax.set_yticklabels(t.index)
-        ax.set_xlabel("mild x severe pairs with evidence")
-        ax.set_ylabel("evidence types")
-        ax.set_title("Gene ranking: genes per cell")
-        ax.grid(False)
-        R.table(t.reset_index(), "ranking_pairs_by_types")
+        pairs = pairs_of(F, ev)
+        pc = pair_colors(F, pairs)
+        n = num(ev["n_evidence_types"]).fillna(0).astype(int)
+        ks = sorted(n.unique())
+        series = []
+        for p in pairs:
+            k = (ev["mild"] == p[1]) & (ev["severe"] == p[2])
+            series.append((pair_label(F, p), [int(((n == v) & k).sum()) for v in ks], pc[(p[1], p[2])], None))
+        S.grouped_bars(ax, [str(v) for v in ks], series)
+        ax.set_xlabel("evidence types at the gene")
+        ax.set_ylabel("genes")
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.15)
+        ax.set_title("Genes by number of evidence types")
+        ax.legend(loc="upper right", fontsize=7)
 
+    # top-ranked genes: which evidence each family has
     ax = axes[2]
-    if rank is None:
-        S.empty_note(ax, "")
+    if rank is None or ev is None:
+        S.empty_note(ax, "needs cohort.modifier_gene_ranking.tsv + cohort.modifier_evidence.tsv")
     else:
-        top = rank.head(30).iloc[::-1]
-        for j, t in enumerate(EVIDENCE_TYPES):
-            has = top["evidence_types"].fillna("").str.contains(t).values
-            ax.scatter(np.full(has.sum(), j), np.arange(len(top))[has], s=60, color=S.SERIES[j],
-                       edgecolor=S.SURFACE, linewidth=1.5, zorder=3)
-        ax.scatter(np.full(len(top), len(EVIDENCE_TYPES) + 0.2), np.arange(len(top)), s=0)
+        top = rank.head(30).iloc[::-1].reset_index(drop=True)
+        e = ev.copy()
+        e["fam"] = [f if f in F.ids else F.of(m) for f, m in zip(e.get("family", e["mild"]), e["mild"])]
+        fams = family_rows(F, e["fam"])
+        nf = max(len(fams), 1)
+        off = {f: (i - (nf - 1) / 2.0) * (0.7 / nf) for i, f in enumerate(fams)}
+        ev_by = e[e["gene"].isin(set(top["gene"]))].groupby(["gene", "fam"])["evidence_types"].agg(
+            lambda s: set(",".join(s.fillna("")).split(",")))
+        for f in fams:
+            xs, ys = [], []
+            for i, g in enumerate(top["gene"]):
+                types = ev_by.get((g, f), set())
+                for j, t in enumerate(EVIDENCE_TYPES):
+                    if t in types:
+                        xs.append(j + off[f])
+                        ys.append(i)
+            ax.scatter(xs, ys, s=34, color=F.color(f), edgecolor=S.SURFACE, linewidth=1, zorder=3, label=F.label(f))
         for i, (_, r) in enumerate(top.iterrows()):
-            ax.text(len(EVIDENCE_TYPES) - 0.3, i, "%s pair(s), %s fam.  p=%s" %
-                    (r["n_pairs"], r["n_families"], r["linkage_p"]), va="center", fontsize=7, color=S.INK2)
+            ax.text(len(EVIDENCE_TYPES) - 0.35, i, "%s fam., %s pair(s)" % (r["n_families"], r["n_pairs"]),
+                    va="center", fontsize=7, color=S.INK2)
         ax.set_yticks(range(len(top)))
-        ax.set_yticklabels(top["gene"])
+        ax.set_yticklabels(top["gene"], fontsize=7)
         ax.set_xticks(range(len(EVIDENCE_TYPES)))
         ax.set_xticklabels(EVIDENCE_TYPES)
-        ax.set_xlim(-0.6, len(EVIDENCE_TYPES) + 1.6)
-        ax.set_title("Top %d ranked genes: evidence" % len(top))
+        ax.set_xlim(-0.6, len(EVIDENCE_TYPES) + 0.9)
+        ax.set_title("Top %d ranked genes: evidence per family" % len(top))
         ax.grid(axis="y", visible=False)
+        ax.legend(loc="upper center", bbox_to_anchor=(0.4, -0.07), ncol=nf, fontsize=7)
     R.save(fig, "candidate_genes", "Candidate genes",
-           "Recurrence = number of mild children in which the gene passes (cohort.gene_recurrence.tsv). "
-           "p = linkage_p of the gene's 1 Mb window.")
+           "Colour = family. 'Shared' = the gene passes in the mild child of >= 2 families (cohort.passing_genes.tsv). "
+           "Ranking from cohort.modifier_gene_ranking.tsv.")
 
 
 def _seq_cmap():
@@ -467,9 +561,9 @@ def _seq_cmap():
     return LinearSegmentedColormap.from_list("seq", ["#f3f8fe"] + S.SEQ)
 
 
-def fig_ibd(R, ev, poo):
-    fig, axes = plt.subplots(1, 3, figsize=(16, 5.2))
-    fig.subplots_adjust(wspace=0.45)
+def fig_ibd(R, F, ev, poo, ibd):
+    fig, axes = plt.subplots(1, 3, figsize=(17, 5.4))
+    fig.subplots_adjust(wspace=0.35)
     if ev is None:
         for a in axes:
             S.empty_note(a, "no cohort.modifier_evidence.tsv")
@@ -477,67 +571,79 @@ def fig_ibd(R, ev, poo):
         return
     ev = ev.copy()
     ev["ibd"] = ev["ibd"].fillna(".").replace("", ".")
+    pairs = pairs_of(F, ev)
+    pc = pair_colors(F, pairs)
+
+    # share of each pair's evidence genes per IBD state (bars) vs share of the genome (black ticks)
     ax = axes[0]
-    rows = []
-    left = np.zeros(len(EVIDENCE_TYPES))
-    for st in S.IBD_ORDER:
-        vals = np.array([((ev["ibd"] == st) & ev["evidence_types"].str.contains(t)).sum() for t in EVIDENCE_TYPES])
-        rows += [(t, st, v) for t, v in zip(EVIDENCE_TYPES, vals)]
-        ax.barh(range(len(EVIDENCE_TYPES)), vals, left=left, color=S.IBD_COLORS[st], height=0.6,
-                label=S.IBD_LABEL[st], edgecolor=S.SURFACE, linewidth=1)
-        left += vals
-    for i, v in enumerate(left):
-        ax.annotate("{:,.0f}".format(v), (v, i), xytext=(3, 0), textcoords="offset points",
-                    va="center", fontsize=7, color=S.INK2)
-    ax.set_yticks(range(len(EVIDENCE_TYPES)))
-    ax.set_yticklabels(EVIDENCE_TYPES)
-    ax.invert_yaxis()
-    ax.set_xlabel("(pair, gene) rows")
-    ax.set_title("Evidence by sib IBD state at the gene")
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=2, fontsize=7)
-    ax.grid(axis="y", visible=False)
-    R.table(pd.DataFrame(rows, columns=["evidence_type", "ibd", "n"]), "evidence_by_ibd")
+    states = S.IBD_ORDER
+    labels = ["IBD0\n(no copy)", "IBD1\n(one copy)", "IBD2\n(both copies)", "unknown"]
+    series, rows = [], []
+    genome = {}
+    for p in pairs:
+        e = ev[(ev["mild"] == p[1]) & (ev["severe"] == p[2])]
+        vals = [100.0 * (e["ibd"] == s).mean() if len(e) else 0 for s in states]
+        series.append((pair_label(F, p), vals, pc[(p[1], p[2])], None))
+        if ibd is not None:
+            seg = ibd[(ibd["mild"] == p[1]) & (ibd["severe"] == p[2])]
+            bp = (num(seg["end"]) - num(seg["start"])).groupby(seg["ibd"].fillna(".").replace("", ".")).sum()
+            genome[p] = [100.0 * bp.get(s, 0) / bp.sum() if bp.sum() else np.nan for s in states]
+        rows += [(F.label(p[0]), p[1], p[2], s, v, genome.get(p, [np.nan] * 4)[i]) for i, (s, v) in enumerate(zip(states, vals))]
+    bars = S.grouped_bars(ax, labels, series, fmt="{:.0f}%")
+    for (lab, _, _, _), bs, p in zip(series, bars, pairs):
+        if p in genome:
+            for b, g in zip(bs, genome[p]):
+                if not np.isnan(g):
+                    ax.plot([b.get_x(), b.get_x() + b.get_width()], [g, g], color=S.INK, linewidth=2, zorder=4)
+    ax.plot([], [], color=S.INK, linewidth=2, label="share of the scanned genome")
+    ax.set_ylabel("% of the pair's evidence genes")
+    ax.set_title("Evidence vs genome by sib IBD state")
+    ax.set_ylim(0, 100)
+    ax.legend(loc="upper left", fontsize=7)
+    R.table(pd.DataFrame(rows, columns=["family", "mild", "severe", "ibd", "pct_evidence_genes", "pct_genome"]),
+            "evidence_by_ibd")
 
+    # can the difference be inherited?
     ax = axes[1]
-    ev["pair"] = ev["mild"] + " vs " + ev["severe"]
-    t = pd.crosstab(ev["pair"], ev["difference_inherited"].fillna("unknown"))
-    order = [c for c in ("yes", "no", "unknown") if c in t.columns]
-    cols = {"yes": S.SERIES[0], "no": S.SERIES[1], "unknown": S.NEUTRAL}
-    lab = {"yes": "yes (IBD0/IBD1: can be inherited)", "no": "no (IBD2: same DNA)", "unknown": "unknown"}
-    left = np.zeros(len(t))
-    for c in order:
-        ax.barh(range(len(t)), t[c], left=left, color=cols[c], height=0.6, label=lab[c],
-                edgecolor=S.SURFACE, linewidth=1)
-        left += t[c].values
-    ax.set_yticks(range(len(t)))
-    ax.set_yticklabels([x.replace(" vs ", "\nvs ") for x in t.index])
-    ax.set_xlabel("(pair, gene) rows")
-    ax.set_title("Is the difference inherited?")
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), fontsize=7)
-    ax.grid(axis="y", visible=False)
-    R.table(t.reset_index(), "difference_inherited")
+    cats = ["yes", "no", "unknown"]
+    lab = {"yes": "yes\n(IBD0/IBD1)", "no": "no\n(IBD2: same DNA)", "unknown": "unknown"}
+    series = []
+    for p in pairs:
+        e = ev[(ev["mild"] == p[1]) & (ev["severe"] == p[2])]["difference_inherited"].fillna("unknown")
+        series.append((pair_label(F, p), [int((e == c).sum()) for c in cats], pc[(p[1], p[2])], None))
+    S.grouped_bars(ax, [lab[c] for c in cats], series)
+    ax.set_ylabel("genes")
+    ax.set_ylim(0, ax.get_ylim()[1] * 1.15)
+    ax.set_title("Can the difference be inherited?")
+    ax.legend(loc="upper right", fontsize=7)
 
+    # parent of origin of the candidate variants, per mild child
     ax = axes[2]
     if poo is None:
         S.empty_note(ax, "no cohort.parent_of_origin.tsv")
     else:
-        poo = poo[poo["mild"] != "cohort"]
+        poo = poo[poo["mild"] != "cohort"].copy()
+        poo = poo.set_index("mild").reindex(F.sort(poo["mild"])).reset_index()
         x = np.arange(len(poo))
+        fams = [F.of(m) for m in poo["mild"]]
         pa, ma = num(poo["n_paternal"]).values, num(poo["n_maternal"]).values
-        b1 = ax.bar(x - 0.2, pa, width=0.38, color=S.SERIES[0], label="paternal copy")
-        b2 = ax.bar(x + 0.2, ma, width=0.38, color=S.SERIES[1], label="maternal copy")
+        b1 = ax.bar(x - 0.2, pa, width=0.38, color=[F.color(f) for f in fams], edgecolor=S.SURFACE)
+        b2 = ax.bar(x + 0.2, ma, width=0.38, color=[F.light(f) for f in fams], hatch=S.HATCH, edgecolor=S.SURFACE)
         S.bar_end_labels(ax, list(b1) + list(b2))
         ax.set_xticks(x)
-        ax.set_xticklabels(["%s\np=%s" % (m, p) for m, p in zip(poo["mild"], poo["p_paternal_vs_maternal"])])
+        ax.set_xticklabels(["%s\n(%s)" % (m, F.label(f)) for m, f in zip(poo["mild"], fams)])
         ax.set_ylabel("candidate variants")
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.12)
         ax.set_title("Parent of origin of candidate variants")
-        ax.legend()
+        ax.legend(handles=F.handles(family_rows(F, fams)) + S.role_handles("paternal copy", "maternal copy"),
+                  loc="upper right", fontsize=7)
     R.save(fig, "evidence_by_ibd", "Evidence by IBD state",
-           "IBD state of the mild x severe pair at the gene (07_haplotypes/sharing). Reflects the transmission "
-           "HMM segments: re-check after the HMM fix.")
+           "Colour = family. Left: if the differences were inherited signal, few would fall in IBD2 (the sibs carry the "
+           "same DNA there); bars tracking the black genome share mean the differences behave like calling noise. "
+           "IBD from 07_haplotypes/sharing.")
 
 
-def fig_ibd_genome(R, ev, ibd, fai):
+def fig_ibd_genome(R, F, ev, ibd, fai):
     if ibd is None:
         return
     ibd = ibd.copy()
@@ -572,178 +678,199 @@ def fig_ibd_genome(R, ev, ibd, fai):
         ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: "%d Mb" % (v / 1e6)))
         ax.grid(axis="y", visible=False)
         ax.legend(loc="lower right", ncol=2)
-        R.save(fig, "ibd_genome_%s_vs_%s" % (mild, sev), "%s vs %s (%s): IBD segments and evidence genes" % (mild, sev, fam),
-               "Grey = no sharing call (excluded chromosome, no informative sites, or different parent phase blocks).")
+        R.save(fig, "ibd_genome_%s_vs_%s" % (mild, sev),
+               "%s: %s vs %s, IBD segments and evidence genes" % (F.label(fam), mild, sev),
+               "One family per figure. Grey = no sharing call (excluded chromosome, no informative sites, or "
+               "different parent phase blocks).")
 
 
-def fig_regions(R, cand, rep, bg):
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5), gridspec_kw={"width_ratios": [1.3, 1]})
-    ax = axes[0]
+def fig_regions(R, F, cand, bg):
+    """Per family: candidate variants by region and rule (one panel each), then the
+    region mix of every family side by side (and the genome-wide background with
+    --background)."""
     if cand is None or not len(cand):
+        fig, ax = plt.subplots(figsize=(8, 4))
         S.empty_note(ax, "no <mild>.mild.vcf files (supporting variants)")
-    else:
-        t = pd.crosstab(cand["region"], cand["reason"]).reindex([r for r in REGION_ORDER if r in set(cand["region"])])
-        reasons = [r for r in REASONS if r in t.columns] + [c for c in t.columns if c not in REASONS]
-        cmap = S.color_map(REASONS + [c for c in t.columns if c not in REASONS])
+        R.save(fig, "regions", "Where the evidence lies")
+        return
+    cand = cand.copy()
+    cand["fam"] = cand["mild"].map(F.of)
+    fams = family_rows(F, cand["fam"])
+    regions = [r for r in REGION_ORDER if r in set(cand["region"])]
+    fig, axes = plt.subplots(1, len(fams) + 1, figsize=(6.2 * (len(fams) + 1), 5.2), sharey=True)
+    fig.subplots_adjust(wspace=0.12)
+    rc = S.color_map(REASONS + sorted(set(cand["reason"]) - set(REASONS)))
+    rows = []
+    for ax, f in zip(axes, fams):
+        c = cand[cand["fam"] == f]
+        t = pd.crosstab(c["region"], c["reason"]).reindex(regions).fillna(0)
         left = np.zeros(len(t))
-        for r in reasons:
-            ax.barh(range(len(t)), t[r], left=left, color=cmap[r], height=0.6, label=r, edgecolor=S.SURFACE, linewidth=1)
+        for r in [r for r in rc if r in t.columns]:
+            ax.barh(range(len(t)), t[r], left=left, color=rc[r], height=0.6, label=r, edgecolor=S.SURFACE, linewidth=1)
             left += t[r].values
+            rows += [(F.label(f), reg, r, int(v)) for reg, v in zip(t.index, t[r])]
         for i, v in enumerate(left):
             ax.annotate("{:,.0f}".format(v), (v, i), xytext=(3, 0), textcoords="offset points",
                         va="center", fontsize=7, color=S.INK2)
-        ax.set_yticks(range(len(t)))
-        ax.set_yticklabels(t.index)
-        ax.invert_yaxis()
-        ax.set_xlabel("supporting variants (all mild children)")
-        ax.set_title("Candidate variants: genomic region, by modifier rule")
-        ax.legend(loc="lower right")
+        ax.set_xlim(0, left.max() * 1.3 if len(left) and left.max() else 1)
+        ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: "{:,.0f}".format(v)))
+        ax.set_xlabel("supporting variants (%s)" % ", ".join(sorted(c["mild"].unique())))
+        ax.set_title("%s: region, by modifier rule" % F.label(f))
         ax.grid(axis="y", visible=False)
-        R.table(t.reset_index(), "candidate_regions")
+        ax.legend(loc="lower right", fontsize=7)
+    axes[0].set_yticks(range(len(regions)))
+    axes[0].set_yticklabels(regions)
+    axes[0].invert_yaxis()
+    R.table(pd.DataFrame(rows, columns=["family", "region", "rule", "n_variants"]), "candidate_regions")
 
-    ax = axes[1]
-    if bg:
-        cats = REGION_ORDER
-        cand_frac = cand["region"].value_counts(normalize=True).reindex(cats).fillna(0) if cand is not None else None
-        bg_tot = Counter()
-        for c in bg.values():
-            bg_tot.update(c)
-        n = sum(bg_tot.values())
-        bg_frac = pd.Series({k: bg_tot[k] / n for k in cats})
-        y = np.arange(len(cats))
-        ax.barh(y - 0.2, bg_frac.values * 100, height=0.38, color=S.NEUTRAL, label="all variants (snpEff VCFs)")
-        if cand_frac is not None:
-            ax.barh(y + 0.2, cand_frac.values * 100, height=0.38, color=S.SERIES[0], label="candidate variants")
-        ax.set_yticks(y)
-        ax.set_yticklabels(cats)
-        ax.invert_yaxis()
-        ax.set_xlabel("% of variants")
-        ax.set_title("Candidates vs genome-wide background")
-        ax.legend(loc="lower right")
-        ax.grid(axis="y", visible=False)
-        R.table(pd.DataFrame({"region": cats, "background_frac": bg_frac.values,
-                              "candidate_frac": cand_frac.values if cand_frac is not None else np.nan}),
-                "region_vs_background")
-    elif cand is not None and len(cand):
-        t = pd.crosstab(cand["mild"], cand["region"], normalize="index") * 100
-        cats = [r for r in REGION_ORDER if r in t.columns]
-        rc = S.color_map(REGION_ORDER)
-        left = np.zeros(len(t))
-        for c in cats:
-            ax.barh(range(len(t)), t[c], left=left, color=rc[c], height=0.6, label=c,
-                    edgecolor=S.SURFACE, linewidth=1)
-            left += t[c].values
-        ax.set_yticks(range(len(t)))
-        ax.set_yticklabels(t.index)
-        ax.set_xlim(0, 100)
-        ax.set_xlabel("% of the mild child's supporting variants")
-        ax.set_title("Region mix per mild child")
-        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=3, fontsize=7)
-        ax.grid(axis="y", visible=False)
-    else:
-        S.empty_note(ax, "run with --background for a genome-wide comparison")
+    ax = axes[-1]
+    series, out = [], []
+    for f in fams:
+        frac = cand.loc[cand["fam"] == f, "region"].value_counts(normalize=True).reindex(regions).fillna(0) * 100
+        series.append(("%s: candidates" % F.label(f), frac.values, F.color(f), None))
+        out.append(("candidates", F.label(f), frac))
+        if bg:
+            tot = Counter()
+            for s, cnt in bg.items():
+                if F.of(s) == f:
+                    tot.update(cnt)
+            n = sum(tot.values())
+            if n:
+                b = pd.Series({k: 100.0 * tot[k] / n for k in regions})
+                series.append(("%s: all variants" % F.label(f), b.values, F.light(f), S.HATCH))
+                out.append(("background", F.label(f), b))
+    S.grouped_bars(ax, regions, series, horizontal=True, labels=False)
+    ax.set_xlabel("% of variants")
+    ax.set_title("Region mix per family" + (" vs all variants" if bg else ""))
+    ax.legend(loc="lower right", fontsize=7)
+    R.table(pd.DataFrame([(k, f, reg, v) for k, f, s in out for reg, v in s.items()],
+                         columns=["set", "family", "region", "pct"]), "region_mix")
     R.save(fig, "regions", "Where the evidence lies",
-           "Region = most severe snpEff effect of the variant (SV gene/exon loss > CDS > splice > UTR > "
-           "non-coding exon > intron > up/downstream > intergenic).")
+           "One panel per family (colour = modifier rule); right: region mix with colour = family%s. Region = most "
+           "severe snpEff effect (SV gene/exon loss > CDS > splice > UTR > non-coding exon > intron > up/downstream > "
+           "intergenic)." % ("; hatched = every variant in the family's snpEff VCFs" if bg else ""))
 
 
-def fig_svs(R, svs, modvars):
-    fig, axes = plt.subplots(2, 2, figsize=(15, 10))
-    fig.subplots_adjust(hspace=0.55, wspace=0.3)
+def fig_svs(R, F, svs, modvars):
     if svs is None or not len(svs):
-        for a in axes.flat:
-            S.empty_note(a, "no SVs found in 06_variants/consolidated/*.master.vcf")
+        fig, ax = plt.subplots(figsize=(8, 4))
+        S.empty_note(ax, "no SVs found in 06_variants/consolidated/*.master.vcf")
         R.save(fig, "svs", "Structural variants")
         return
+    svs = svs.copy()
+    svs["fam"] = svs["sample"].map(F.of)
+    fams = family_rows(F, svs["fam"])
     types = [t for t in SV_TYPES if t in set(svs["svtype"])] + sorted(set(svs["svtype"]) - set(SV_TYPES))
-    cmap = S.color_map(types)
-    ax = axes[0, 0]
-    t = pd.crosstab(svs["sample"], svs["svtype"]).reindex(columns=types).fillna(0)
-    bottom = np.zeros(len(t))
-    for ty in types:
-        ax.bar(range(len(t)), t[ty], bottom=bottom, color=cmap[ty], label=ty, width=0.65,
-               edgecolor=S.SURFACE, linewidth=1)
-        bottom += t[ty].values
-    for i, v in enumerate(bottom):
-        ax.annotate("{:,.0f}".format(v), (i, v), xytext=(0, 2), textcoords="offset points",
-                    ha="center", fontsize=7, color=S.INK2)
-    ax.set_xticks(range(len(t)))
-    ax.set_xticklabels(t.index, rotation=30, ha="right")
-    ax.set_ylabel("SVs")
-    ax.set_title("SVs per sample by type")
-    ax.set_ylim(0, bottom.max() * 1.1)
-    ax.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0), fontsize=7)
-    R.table(t.reset_index(), "sv_counts")
+    tc = S.color_map(types)
+    mv = None
+    if modvars is not None and len(modvars):
+        mv = modvars[modvars["svtype"].fillna(".") != "."].copy()
+        mv["fam"] = [f if f in F.ids else F.of(m) for f, m in zip(mv.get("family", mv["mild"]), mv["mild"])]
 
-    ax = axes[0, 1]
-    sz = svs[svs["size"] > 0]
-    if len(sz):
-        bins = np.logspace(np.log10(max(sz["size"].min(), 30)), np.log10(sz["size"].max() + 1), 60)
+    # one row per family: SVs per sample by type | parent of origin | SVs among the candidates
+    fig, axes = plt.subplots(len(fams), 3, figsize=(18, 4.3 * len(fams)), squeeze=False,
+                             gridspec_kw={"width_ratios": [1, 1.2, 1]})
+    fig.subplots_adjust(hspace=0.85, wspace=0.35)
+    ymax = pd.crosstab(svs["sample"], svs["svtype"]).sum(axis=1).max()
+    for r, f in enumerate(fams):
+        d = svs[svs["fam"] == f]
+        ax = axes[r, 0]
+        t = pd.crosstab(d["sample"], d["svtype"]).reindex(columns=types).fillna(0)
+        t = t.reindex(F.sort(t.index))
+        bottom = np.zeros(len(t))
         for ty in types:
-            v = sz.loc[sz["svtype"] == ty, "size"]
-            if len(v):
-                ax.hist(v, bins=bins, histtype="step", linewidth=2, color=cmap[ty], label="%s (n=%d)" % (ty, len(v)))
-        ax.set_xscale("log")
-        ax.set_xlabel("SV size (bp)")
-        ax.set_ylabel("SVs (all samples)")
-        ax.axvline(300, color=S.AXIS, linewidth=1, linestyle="--")
-        ax.annotate("Alu ~300 bp", (300, ax.get_ylim()[1] * 0.95), xytext=(3, 0), textcoords="offset points",
-                    fontsize=7, color=S.INK2)
-        ax.set_title("SV size distribution")
-        ax.legend()
-    else:
-        S.empty_note(ax, "no SV sizes")
+            ax.bar(range(len(t)), t[ty], bottom=bottom, color=tc[ty], label=ty, width=0.65,
+                   edgecolor=S.SURFACE, linewidth=1)
+            bottom += t[ty].values
+        for i, v in enumerate(bottom):
+            ax.annotate("{:,.0f}".format(v), (i, v), xytext=(0, 2), textcoords="offset points",
+                        ha="center", fontsize=7, color=S.INK2)
+        ax.set_xticks(range(len(t)))
+        ax.set_xticklabels(t.index, rotation=25, ha="right")
+        ax.set_ylabel("SVs")
+        ax.set_ylim(0, ymax * 1.12)
+        ax.set_title("%s: SVs per sample by type" % F.label(f))
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.3), ncol=len(types), fontsize=7)
 
-    ax = axes[1, 0]
-    o = svs.copy()
-    o.loc[o["de_novo"], "origin"] = "de novo"
-    o = o[o["origin"] != "."]
-    if len(o):
-        t = pd.crosstab(o["sample"], o["origin"], normalize="index") * 100
-        order = [c for c in ("paternal", "maternal", "both", "de novo", "unknown") if c in t.columns]
-        ocol = {"paternal": S.SERIES[0], "maternal": S.SERIES[1], "both": S.SERIES[2],
-                "de novo": S.SERIES[7], "unknown": S.NEUTRAL}
-        left = np.zeros(len(t))
-        for c in order:
-            ax.barh(range(len(t)), t[c], left=left, color=ocol[c], height=0.6, label=c,
-                    edgecolor=S.SURFACE, linewidth=1)
-            left += t[c].values
-        ax.set_yticks(range(len(t)))
-        ax.set_yticklabels(t.index)
-        ax.set_xlabel("% of the child's SVs")
-        ax.set_xlim(0, 100)
-        ax.set_title("SV parent of origin (children)")
-        ax.legend(loc="lower right", ncol=len(order), bbox_to_anchor=(1, -0.32))
-        ax.grid(axis="y", visible=False)
-        R.table(t.reset_index(), "sv_origin_pct")
-    else:
-        S.empty_note(ax, "no ORIGIN on SVs (trio mode off?)")
+        ax = axes[r, 1]
+        o = d.copy()
+        o.loc[o["de_novo"], "origin"] = "de novo"
+        o = o[o["origin"] != "."]
+        if len(o):
+            t = pd.crosstab(o["sample"], o["origin"], normalize="index") * 100
+            t = t.reindex(F.sort(t.index))
+            order = [c for c in ("paternal", "maternal", "both", "de novo", "unknown") if c in t.columns]
+            ocol = {"paternal": S.SERIES[0], "maternal": S.SERIES[1], "both": S.SERIES[2],
+                    "de novo": S.SERIES[7], "unknown": S.NEUTRAL}
+            left = np.zeros(len(t))
+            for c in order:
+                ax.barh(range(len(t)), t[c], left=left, color=ocol[c], height=0.6, label=c,
+                        edgecolor=S.SURFACE, linewidth=1)
+                left += t[c].values
+            ax.set_yticks(range(len(t)))
+            ax.set_yticklabels(t.index)
+            ax.set_xlim(0, 100)
+            ax.set_xlabel("% of the child's SVs")
+            ax.legend(loc="upper center", ncol=len(order), bbox_to_anchor=(0.5, -0.22), fontsize=7)
+            ax.grid(axis="y", visible=False)
+            R.table(t.reset_index().assign(family=F.label(f)), "sv_origin_pct_%s" % F.label(f).replace(" ", "_"))
+        else:
+            S.empty_note(ax, "no ORIGIN on SVs (trio mode off?)")
+        ax.set_title("%s: SV parent of origin (children)" % F.label(f))
 
-    ax = axes[1, 1]
-    if modvars is None or not len(modvars):
-        S.empty_note(ax, "no modifier_variants tables")
-    else:
-        mv = modvars[modvars["svtype"].fillna(".") != "."]
-        if not len(mv):
+        ax = axes[r, 2]
+        m = mv[mv["fam"] == f] if mv is not None else None
+        if m is None or not len(m):
             S.empty_note(ax, "no SVs among the candidate variants")
         else:
-            t = pd.crosstab(mv["svtype"], mv["reason"])
-            reasons = [r for r in REASONS if r in t.columns]
+            t = pd.crosstab(m["svtype"], m["reason"])
+            reasons = [x for x in REASONS if x in t.columns]
             rc = S.color_map(REASONS)
-            x = np.arange(len(t))
-            w = 0.8 / max(len(reasons), 1)
-            for i, r in enumerate(reasons):
-                bars = ax.bar(x + i * w - 0.4 + w / 2, t[r], width=w * 0.92, color=rc[r], label=r)
-                S.bar_end_labels(ax, bars)
-            ax.set_xticks(x)
-            ax.set_xticklabels(t.index)
+            S.grouped_bars(ax, list(t.index), [(x, t[x].values, rc[x], None) for x in reasons])
             ax.set_ylabel("(gene, SV) rows")
-            ax.set_title("SVs among the candidate variants")
-            ax.legend()
-            R.table(t.reset_index(), "candidate_svs")
-    R.save(fig, "svs", "Structural variants",
-           "From the consolidated master VCFs (Sniffles, phased by longphase). Sizes: SVLEN, else END - POS, "
-           "else ALT length for sequence-resolved insertions.")
+            ax.set_ylim(0, ax.get_ylim()[1] * 1.35)
+            ax.legend(loc="upper left", fontsize=7)
+        ax.set_title("%s: SVs among the candidate variants" % F.label(f))
+    R.table(pd.crosstab([svs["fam"].map(F.label), svs["sample"]], svs["svtype"]).reset_index(), "sv_counts")
+    R.save(fig, "svs", "Structural variants by family",
+           "One row of panels per family. From the consolidated master VCFs (Sniffles, phased by longphase).")
+
+    # sizes: one panel per SV type, colour = family, SVs per sample of the family
+    sz = svs[svs["size"] > 0]
+    st = [t for t in types if t != "BND" and (sz["svtype"] == t).any()]
+    if not st:
+        return
+    fig, axes = plt.subplots(1, len(st), figsize=(4.8 * len(st), 4.4), squeeze=False)
+    bins = np.logspace(np.log10(max(sz["size"].min(), 30)), np.log10(sz["size"].max() + 1), 50)
+    rows = []
+    for ax, ty in zip(axes[0], st):
+        for f in fams:
+            d = svs[(svs["fam"] == f) & (svs["svtype"] == ty)]
+            v = d.loc[d["size"] > 0, "size"]
+            ns = max(d["sample"].nunique(), 1)
+            if len(v):
+                h, _ = np.histogram(v, bins=bins)
+                ax.step(bins[:-1], h / float(ns), where="post", color=F.color(f), linewidth=1.8,
+                        label="%s (%d samples)" % (F.label(f), ns))
+            rows.append((F.label(f), ty, len(d), len(v), ns))
+        ax.set_xscale("log")
+        ax.set_xlabel("SV size (bp)")
+        if ty in ("DEL", "INS"):
+            ax.axvline(300, color=S.AXIS, linewidth=1, linestyle="--")
+            ax.annotate("Alu ~300 bp", (300, 1), xycoords=("data", "axes fraction"), xytext=(3, -10),
+                        textcoords="offset points", fontsize=7, color=S.INK2)
+        ax.set_title(ty)
+        ax.legend(fontsize=7, loc="upper right")
+    axes[0, 0].set_ylabel("SVs per sample")
+    t = pd.DataFrame(rows, columns=["family", "svtype", "n_svs", "n_with_size", "n_samples"])
+    R.table(t, "sv_sizes")
+    missing = t[t["n_svs"] > t["n_with_size"]]
+    note = ("Colour = family; counts are per sample, so families with different numbers of samples compare directly. "
+            "Size = SVLEN, else END - POS, else ALT length.")
+    if len(missing):
+        note += " No size for %s of %s SVs (master VCFs from before SVLEN was carried through)." % (
+            "{:,}".format(int((missing["n_svs"] - missing["n_with_size"]).sum())), "{:,}".format(int(t["n_svs"].sum())))
+    R.save(fig, "sv_sizes", "SV size distribution by family", note)
 
 
 def read_fai(path):
@@ -768,6 +895,7 @@ def main():
                     help="also read 06_variants/snpeff_af/*.snpeff.af.vcf.gz for genome-wide region counts (slow)")
     ap.add_argument("--background-max-records", type=int, default=0,
                     help="with --background: stop after this many records per sample (0 = all)")
+    ap.add_argument("--family-json", help="the pipeline's family JSON (default: families from 07_haplotypes)")
     args = ap.parse_args()
 
     res = args.results
@@ -800,15 +928,16 @@ def main():
     S.log(TAG, "evidence rows %s, ranked genes %s, mild VCFs %d, SV records %d" % (
         len(ev) if ev is not None else 0, len(rank) if rank is not None else 0, len(mild_vcfs), len(svs)))
 
+    F = S.load_families(res, args.family_json)
     R = S.Report(out, "modifier")
-    fig_evidence_overview(R, ev)
-    fig_variants_cnv_repeats(R, passing, cnv, rep, meth)
-    fig_cnv_scatter(R, cnv, gene_cn, args.cnv_labels)
-    fig_candidate_genes(R, passing, rec, rank)
-    fig_ibd(R, ev, poo)
-    fig_ibd_genome(R, ev, ibd, read_fai(args.fai))
-    fig_regions(R, cand, rep, bg)
-    fig_svs(R, svs, modvars)
+    fig_evidence_overview(R, F, ev)
+    fig_variants_cnv_repeats(R, F, passing, cnv, rep, meth)
+    fig_cnv_scatter(R, F, cnv, gene_cn, args.cnv_labels)
+    fig_candidate_genes(R, F, passing, rec, rank, ev)
+    fig_ibd(R, F, ev, poo, ibd)
+    fig_ibd_genome(R, F, ev, ibd, read_fai(args.fai))
+    fig_regions(R, F, cand, bg)
+    fig_svs(R, F, svs, modvars)
     n = R.close()
     S.log(TAG, "%d figures -> %s (modifier.pdf, png/, tables/)" % (n, out))
 

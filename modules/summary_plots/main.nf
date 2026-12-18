@@ -19,12 +19,14 @@ process SUMMARY_PLOTS {
         val(results_dir)                    // absolute path of the published results
         tuple path(ref), path(fai)          // reference + .fai (chromosome lengths)
         path(scripts, stageAs: 'summary_plots_bin/*')
+        path(family_json, stageAs: 'family_json/*')   // the pipeline's family JSON, or NO_FILE
 
     output:
         path("summary_plots"), emit: summary_plots_ch
 
     script:
     def extra = params.summary_plots_args ?: ''
+    def fam = family_json.name != 'NO_FILE' ? "--family-json ${family_json}" : ''
     """
     #!/bin/bash
     set -euo pipefail
@@ -57,6 +59,7 @@ process SUMMARY_PLOTS {
         -o summary_plots \\
         --fai ${fai} \\
         --threads ${task.cpus} \\
+        ${fam} \\
         \$pptx_flag \\
         ${extra} || echo "WARNING: some summary plots failed -- see .command.err" >&2
 

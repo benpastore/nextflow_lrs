@@ -26,14 +26,16 @@ def main():
     ap.add_argument("--skip-alignment", action="store_true", help="skip the BAM-based alignment figures")
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--no-pptx", action="store_true", help="don't build summary_plots.pptx")
+    ap.add_argument("--family-json", help="the pipeline's family JSON (default: families from 07_haplotypes)")
     args = ap.parse_args()
     out = args.outdir or os.path.join(args.results, "summary_plots")
     fai = ["--fai", args.fai] if args.fai else []
+    fam = ["--family-json", args.family_json] if args.family_json else []
     runs = [
         ("plot_read_alignment_qc.py", ["-o", os.path.join(out, "qc"), "--threads", str(args.threads)]
-         + (["--skip-alignment"] if args.skip_alignment else [])),
-        ("plot_haplotype_qc.py", ["-o", os.path.join(out, "haplotypes")] + fai),
-        ("plot_modifier_summary.py", ["-o", os.path.join(out, "modifier")] + fai
+         + (["--skip-alignment"] if args.skip_alignment else []) + fam),
+        ("plot_haplotype_qc.py", ["-o", os.path.join(out, "haplotypes")] + fai + fam),
+        ("plot_modifier_summary.py", ["-o", os.path.join(out, "modifier")] + fai + fam
          + (["--background"] if args.background else [])),
     ]
     failed = []

@@ -61,68 +61,84 @@ def autosomal(df):
     return df[df["chrom"].isin(S.AUTOSOMES)]
 
 
-def fig_crossovers(R, summ):
+def role_bars(ax, F, children, values, x, labels=True, fmt="{:,.0f}"):
+    """Paternal (family colour) and maternal (lighter, hatched) bar per child.
+    values: {"father": Series by child, "mother": Series by child}."""
+    out = []
+    for role, dx in (("father", -0.2), ("mother", 0.2)):
+        v = values[role].reindex(children)
+        cols = [F.color(F.of(c)) if role == "father" else F.light(F.of(c)) for c in children]
+        bars = ax.bar(x + dx, v.fillna(0).values, width=0.36, color=cols, edgecolor=S.SURFACE, linewidth=0.6,
+                      hatch=None if role == "father" else S.HATCH)
+        if labels:
+            S.bar_end_labels(ax, bars, fmt=fmt)
+        out.append(bars)
+    return out
+
+
+def family_legend(ax, F, children, paternal="paternal", maternal="maternal", **kw):
+    h = F.handles(F.present(children)) + S.role_handles(paternal, maternal)
+    kw.setdefault("loc", "upper center")
+    kw.setdefault("bbox_to_anchor", (0.5, -0.2))
+    ax.legend(handles=h, ncol=len(h), fontsize=7, **kw)
+
+
+def fig_crossovers(R, F, summ):
     fig, axes = plt.subplots(1, 3, figsize=(16, 4.8), gridspec_kw={"width_ratios": [1.4, 1, 1]})
     a = autosomal(summ)
     g = a.groupby(["child", "parent_role"]).agg(
         switches=("n_within_block_switches", "sum"), blocks=("n_phase_blocks", "sum"),
         informative=("n_informative", "sum"), mismatch=("n_mismatch", "sum")).reset_index()
     g["mismatch_pct"] = 100 * g["mismatch"] / g["informative"].replace(0, np.nan)
-    children = sorted(g["child"].unique())
+    children = F.sort(g["child"].unique())
     x = np.arange(len(children))
+
+    def by_role(col):
+        return {r: g[g["parent_role"] == r].set_index("child")[col] for r in ("father", "mother")}
+
     ax = axes[0]
-    for k, (role, dx) in enumerate((("father", -0.2), ("mother", 0.2))):
+    for role, dx in (("father", -0.2), ("mother", 0.2)):
         lo, hi, mean = EXPECTED[role]
         for i in x:
-            ax.fill_between([i + dx - 0.19, i + dx + 0.19], lo, hi, color=ROLE_COLOR[role], alpha=0.12, linewidth=0)
-        v = g[g["parent_role"] == role].set_index("child").reindex(children)["switches"].fillna(0)
-        bars = ax.bar(x + dx, v.values, width=0.36, color=ROLE_COLOR[role],
-                      label="%s (expected ~%d)" % ("paternal" if role == "father" else "maternal", mean))
-        S.bar_end_labels(ax, bars)
-    ax.set_xticks(x)
-    ax.set_xticklabels(children, rotation=20, ha="right")
+            ax.fill_between([i + dx - 0.19, i + dx + 0.19], lo, hi, color=S.INK2, alpha=0.18, linewidth=0, zorder=0)
+    role_bars(ax, F, children, by_role("switches"), x)
     ax.set_ylabel("switches within phase blocks (autosomes)")
     if g["switches"].max() > 200:
         ax.set_yscale("log")
     ax.set_title("Crossovers per child and parent")
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2, fontsize=7)
+    family_legend(ax, F, children, "paternal (expected ~%d)" % EXPECTED["father"][2],
+                  "maternal (expected ~%d)" % EXPECTED["mother"][2], bbox_to_anchor=(0.5, -0.22))
 
     ax = axes[1]
-    for role, dx in (("father", -0.2), ("mother", 0.2)):
-        v = g[g["parent_role"] == role].set_index("child").reindex(children)["mismatch_pct"]
-        bars = ax.bar(x + dx, v.values, width=0.36, color=ROLE_COLOR[role],
-                      label="paternal" if role == "father" else "maternal")
-        S.bar_end_labels(ax, bars, fmt="{:.1f}%")
-    ax.set_xticks(x)
-    ax.set_xticklabels(children, rotation=20, ha="right")
+    role_bars(ax, F, children, by_role("mismatch_pct"), x, fmt="{:.1f}%")
     ax.set_ylabel("informative sites disagreeing with the path (%)")
     ax.set_title("Genotype mismatch rate")
     ax.set_ylim(0, ax.get_ylim()[1] * 1.15)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2, fontsize=7)
 
     ax = axes[2]
-    for role, dx in (("father", -0.2), ("mother", 0.2)):
-        v = g[g["parent_role"] == role].set_index("child").reindex(children)["blocks"]
-        bars = ax.bar(x + dx, v.values, width=0.36, color=ROLE_COLOR[role],
-                      label="father" if role == "father" else "mother")
-        S.bar_end_labels(ax, bars)
-    ax.set_xticks(x)
-    ax.set_xticklabels(children, rotation=20, ha="right")
+    role_bars(ax, F, children, by_role("blocks"), x)
     ax.set_ylabel("parent phase blocks with sites (autosomes)")
     ax.set_title("Parent phase blocks")
     ax.set_ylim(0, ax.get_ylim()[1] * 1.15)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2, fontsize=7)
+    family_legend(ax, F, children, "father", "mother", bbox_to_anchor=(0.5, -0.22))
+    for ax in axes:
+        ax.set_xticks(x)
+        ax.set_xticklabels(children, rotation=20, ha="right")
+    g.insert(0, "family", [F.label(F.of(c)) for c in g["child"]])
     R.table(g, "crossovers")
     R.save(fig, "crossovers", "Transmission HMM: crossovers and consistency",
-           "Shaded = typical range per meiosis (paternal 15-40, maternal 25-65; deCODE means ~26 / ~42). "
+           "Colour = family; paternal solid, maternal lighter + hatched. "
+           "Grey band = typical range per meiosis (paternal 15-40, maternal 25-65; deCODE means ~26 / ~42). "
            "Far above it = genotype or parental phasing errors, not crossovers. Mismatch should be near the HMM error rate.")
 
 
-def fig_switch_heatmap(R, summ):
+def fig_switch_heatmap(R, F, summ):
     a = autosomal(summ).copy()
     a["track"] = a["child"] + " / " + a["parent_role"].map({"father": "paternal", "mother": "maternal"})
     t = a.pivot_table(index="track", columns="chrom", values="n_within_block_switches", aggfunc="sum")
     t = t.reindex(columns=[c for c in S.AUTOSOMES if c in t.columns])
+    tracks = ["%s / %s" % (c, r) for c in F.sort(a["child"].unique()) for r in ("paternal", "maternal")]
+    t = t.reindex([k for k in tracks if k in t.index])
     fig, ax = plt.subplots(figsize=(15, 0.42 * len(t) + 1.8))
     from matplotlib.colors import LinearSegmentedColormap, LogNorm
     cmap = LinearSegmentedColormap.from_list("seq", ["#f3f8fe"] + S.SEQ)
@@ -138,7 +154,9 @@ def fig_switch_heatmap(R, summ):
     ax.set_yticklabels(t.index)
     ax.set_xlabel("chromosome")
     ax.grid(False)
-    ax.grid(False)
+    S.family_strip(ax, F, [k.split(" / ")[0] for k in t.index])
+    ax.legend(handles=F.handles(F.present([k.split(" / ")[0] for k in t.index])), loc="upper left",
+              bbox_to_anchor=(0, -0.14), ncol=len(F.ids) + 1, fontsize=7)
     cb = fig.colorbar(im, ax=ax, fraction=0.02, pad=0.01)
     vmax = max(np.nanmax(vals) + 1, 10)
     ticks = [t for t in (1, 2, 3, 5, 11, 21, 51, 101, 201, 501, 1001, 2001, 5001) if t <= vmax]
@@ -150,16 +168,16 @@ def fig_switch_heatmap(R, summ):
     R.table(t.reset_index(), "switches_per_chrom")
     R.save(fig, "switches_per_chromosome", "Switches per chromosome",
            "Expect 0-4 per chromosome per parent. A chromosome far above the rest points to a local "
-           "problem (phasing, mapping, a structural rearrangement).")
+           "problem (phasing, mapping, a structural rearrangement). Square left of each row = family.")
 
 
-def fig_segments(R, seg):
+def fig_segments(R, F, seg):
     """One row per family (shared axes, so families compare directly):
     segment length distribution, and support vs disagreement per segment."""
     s = autosomal(seg).copy()
     s["length"] = (s["end"] - s["start"]).clip(lower=1)
     s["mm_pct"] = 100 * s["n_mismatch"] / s["n_informative"].replace(0, np.nan)
-    fams = sorted(s["family"].unique())
+    fams = sorted(s["family"].unique(), key=F.index)
     fig, axes = plt.subplots(len(fams), 2, figsize=(14, 3.8 * len(fams)), squeeze=False,
                              sharex="col", sharey="col")
     fig.subplots_adjust(hspace=0.45)
@@ -169,25 +187,26 @@ def fig_segments(R, seg):
         f = s[s["family"] == fam]
         kids = ", ".join(sorted(f["child"].unique()))
         ax = axes[i, 0]
+        rc = {"father": (F.color(fam), "-"), "mother": (F.light(fam), "--")}
         for role in ("father", "mother"):
             v = f.loc[f["parent_role"] == role, "length"]
-            ax.hist(v, bins=bins, histtype="step", linewidth=2, color=ROLE_COLOR[role],
+            ax.hist(v, bins=bins, histtype="step", linewidth=2, color=rc[role][0], linestyle=rc[role][1],
                     label="%s (n=%d, median %.1f Mb)" % ("paternal" if role == "father" else "maternal",
                                                          len(v), v.median() / 1e6 if len(v) else 0))
         ax.axvline(1e6, color=S.AXIS, linestyle="--", linewidth=1)
         ax.set_xscale("log")
         ax.set_ylabel("segments")
-        ax.set_title("%s: segment lengths (%s)" % (fam, kids))
+        ax.set_title("%s: segment lengths (%s)" % (F.label(fam), kids))
         ax.legend(fontsize=7)
 
         ax = axes[i, 1]
         for role in ("father", "mother"):
             ff = f[f["parent_role"] == role]
-            ax.scatter(ff["n_informative"], ff["mm_pct"], s=10, alpha=0.5, color=ROLE_COLOR[role],
+            ax.scatter(ff["n_informative"], ff["mm_pct"], s=10, alpha=0.5, color=rc[role][0],
                        edgecolor="none", label="paternal" if role == "father" else "maternal")
         ax.set_xscale("log")
         ax.set_ylabel("mismatching sites (%)")
-        ax.set_title("%s: support vs disagreement" % fam)
+        ax.set_title("%s: support vs disagreement" % F.label(fam))
         ax.legend(fontsize=7)
     axes[-1, 0].set_xlabel("segment length (bp; dashed = 1 Mb)")
     axes[-1, 1].set_xlabel("informative sites in the segment")
@@ -198,7 +217,7 @@ def fig_segments(R, seg):
     R.table(s.groupby(["family", "child", "parent_role"])["length"].describe().reset_index(), "segment_lengths")
     R.save(fig, "segments", "Transmission segments by family",
            "Real inherited segments are mostly tens of Mb. Many short, weakly supported segments = noise. "
-           "Axes are shared between families.")
+           "Axes are shared between families. Colour = family; paternal solid / dark, maternal dashed / light.")
 
 
 def switch_positions(seg):
@@ -211,7 +230,7 @@ def switch_positions(seg):
     return out
 
 
-def fig_shared_switches(R, seg, window):
+def fig_shared_switches(R, F, seg, window):
     sw = switch_positions(autosomal(seg))
     rows = []
     for (fam, role, chrom), kids in sw.items():
@@ -230,12 +249,12 @@ def fig_shared_switches(R, seg, window):
     else:
         g = df.groupby(["child", "parent_role"])["shared_with_sib"].agg(["sum", "count"]).reset_index()
         g["pct"] = 100 * g["sum"] / g["count"]
-        children = sorted(g["child"].unique())
+        children = F.sort(g["child"].unique())
         x = np.arange(len(children))
-        for role, dx in (("father", -0.2), ("mother", 0.2)):
-            v = g[g["parent_role"] == role].set_index("child").reindex(children)
-            bars = ax.bar(x + dx, v["pct"].values, width=0.36, color=ROLE_COLOR[role],
-                          label="paternal" if role == "father" else "maternal")
+        vals = {r: g[g["parent_role"] == r].set_index("child") for r in ("father", "mother")}
+        bars_by_role = role_bars(ax, F, children, {r: vals[r]["pct"] for r in vals}, x, labels=False)
+        for role, bars in zip(("father", "mother"), bars_by_role):
+            v = vals[role].reindex(children)
             for b, n, k in zip(bars, v["count"].fillna(0), v["sum"].fillna(0)):
                 ax.annotate("%d/%d" % (k, n), (b.get_x() + b.get_width() / 2, b.get_height()), xytext=(0, 2),
                             textcoords="offset points", ha="center", fontsize=7, color=S.INK2)
@@ -243,7 +262,7 @@ def fig_shared_switches(R, seg, window):
         ax.set_xticklabels(children)
         ax.set_ylabel("% of switches with a sib switch nearby")
         ax.set_ylim(0, 105)
-        ax.legend()
+        family_legend(ax, F, children, bbox_to_anchor=(0.5, -0.12))
         R.table(df, "switch_positions")
     ax.set_title("Switches shared between siblings (within %g Mb)" % (window / 1e6))
     R.save(fig, "shared_switches", "Parental phasing errors",
@@ -251,7 +270,7 @@ def fig_shared_switches(R, seg, window):
            "parent's phasing, not from meiosis.")
 
 
-def fig_paintings(R, seg, lengths):
+def fig_paintings(R, F, seg, lengths):
     s = autosomal(seg)
     for fam, f in s.groupby("family"):
         kids = sorted(f["child"].unique())
@@ -278,12 +297,12 @@ def fig_paintings(R, seg, lengths):
             ax.barh([-9], [0], color=HAP_COLOR[hp], label="parent haplotype %d" % hp)
         ax.legend(loc="lower right")
         order = ", ".join("%s %s" % (k, "pat" if r == "father" else "mat") for k, r in tracks)
-        R.save(fig, "painting_%s" % fam, "%s: inherited parental haplotypes" % fam,
+        R.save(fig, "painting_%s" % fam, "%s (%s): inherited parental haplotypes" % (F.label(fam), fam),
                "Tracks per chromosome, top to bottom: %s (maternal tracks lighter). Haplotype 1/2 labels are only "
                "comparable within one parent phase block; colour changes inside a chromosome are crossovers." % order)
 
 
-def fig_origin(R, origin_files):
+def fig_origin(R, F, origin_files):
     rows = []
     for p in origin_files:
         child = os.path.basename(p).replace(".origin.tsv.gz", "")
@@ -300,69 +319,77 @@ def fig_origin(R, origin_files):
         rows.append(rec)
         S.log(TAG, "origin %s: %d sites" % (child, n))
     df = pd.DataFrame(rows).fillna(0)
-    fig, axes = plt.subplots(1, 2, figsize=(15, 0.5 * len(df) + 2.5), gridspec_kw={"width_ratios": [2, 1]})
-    ax = axes[0]
+    df["family"] = df["child"].map(F.of)
+    df = df.set_index("child").reindex(F.sort(df["child"])).reset_index()
+    fams = F.present(df["child"])
+    nk = [int((df["family"] == f).sum()) for f in fams]
+    fig, axes = plt.subplots(len(fams), 2, figsize=(15, 0.55 * len(df) + 1.6 * len(fams) + 1.2), squeeze=False,
+                             gridspec_kw={"width_ratios": [2, 1], "height_ratios": nk}, sharex="col")
+    fig.subplots_adjust(hspace=0.35)
     keys = ["%s/%s" % k for k in ORIGIN_ORDER if "%s/%s" % k in df.columns]
     keys += [c for c in df.columns if "/" in c and c not in keys]
     colors = {"paternal/mendelian": S.SEQ[4], "paternal/mendelian_one_parent": S.SEQ[2], "paternal/transmission": S.SEQ[0],
               "maternal/mendelian": "#a8400f", "maternal/mendelian_one_parent": S.SERIES[1], "maternal/transmission": "#f9b48f",
               "both/homozygous": S.SERIES[2], "unknown/conflict": S.SERIES[7], "unknown/de novo": S.SERIES[6]}
-    left = np.zeros(len(df))
-    for k in keys:
-        ax.barh(range(len(df)), df[k], left=left, color=colors.get(k, S.NEUTRAL), height=0.6,
-                label=k.replace("/", ": ").rstrip(": "), edgecolor=S.SURFACE, linewidth=1)
-        left += df[k].values
-    ax.set_yticks(range(len(df)))
-    ax.set_yticklabels(["%s (%.1fM)" % (c, n / 1e6) for c, n in zip(df["child"], df["n_sites"])])
-    ax.set_xlim(0, 100)
-    ax.set_xlabel("% of the child's ALT sites")
-    ax.set_title("How each site's parent of origin was assigned")
-    ax.legend(ncol=4, loc="upper center", bbox_to_anchor=(0.5, -0.18), fontsize=7)
-    ax.grid(axis="y", visible=False)
+    for r, f in enumerate(fams):
+        d = df[df["family"] == f]
+        ax = axes[r, 0]
+        left = np.zeros(len(d))
+        for k in keys:
+            ax.barh(range(len(d)), d[k], left=left, color=colors.get(k, S.NEUTRAL), height=0.6,
+                    label=k.replace("/", ": ").rstrip(": "), edgecolor=S.SURFACE, linewidth=1)
+            left += d[k].values
+        ax.set_yticks(range(len(d)))
+        ax.set_yticklabels(["%s (%.1fM)" % (c, n / 1e6) for c, n in zip(d["child"], d["n_sites"])])
+        ax.set_xlim(0, 100)
+        ax.set_title("%s: how each site's parent of origin was assigned" % F.label(f))
+        ax.grid(axis="y", visible=False)
 
-    ax = axes[1]
-    y = np.arange(len(df))
-    b1 = ax.barh(y - 0.2, df["pct_father_hap"], height=0.38, color=ROLE_COLOR["father"], label="paternal haplotype")
-    b2 = ax.barh(y + 0.2, df["pct_mother_hap"], height=0.38, color=ROLE_COLOR["mother"], label="maternal haplotype")
-    S.bar_end_labels(ax, list(b1) + list(b2), fmt="{:.0f}%", horizontal=True)
-    ax.set_yticks(y)
-    ax.set_yticklabels(df["child"])
-    ax.set_xlim(0, 110)
-    ax.set_xlabel("% of ALT sites")
-    ax.set_title("Sites with a parental haplotype label")
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2, fontsize=7)
-    ax.grid(axis="y", visible=False)
+        ax = axes[r, 1]
+        y = np.arange(len(d))
+        b1 = ax.barh(y - 0.2, d["pct_father_hap"], height=0.38, color=F.color(f), edgecolor=S.SURFACE)
+        b2 = ax.barh(y + 0.2, d["pct_mother_hap"], height=0.38, color=F.light(f), hatch=S.HATCH, edgecolor=S.SURFACE)
+        S.bar_end_labels(ax, list(b1) + list(b2), fmt="{:.0f}%", horizontal=True)
+        ax.set_yticks(y)
+        ax.set_yticklabels(d["child"])
+        ax.set_xlim(0, 110)
+        ax.set_title("%s: sites with a parental haplotype label" % F.label(f))
+        ax.grid(axis="y", visible=False)
+    axes[-1, 0].set_xlabel("% of the child's ALT sites")
+    axes[-1, 1].set_xlabel("% of ALT sites")
+    axes[-1, 0].legend(*axes[0, 0].get_legend_handles_labels(), ncol=4, loc="upper center",
+                       bbox_to_anchor=(0.5, -0.35 if len(fams) > 1 else -0.18), fontsize=7)
+    family_legend(axes[-1, 1], F, df["child"], "paternal haplotype", "maternal haplotype",
+                  bbox_to_anchor=(0.5, -0.35 if len(fams) > 1 else -0.18))
+    df["family"] = df["family"].map(F.label)
     R.table(df, "origin_sources")
     R.save(fig, "origin", "Parent of origin per child",
            "mendelian = the parents' genotypes decide it; transmission = from the HMM segments; "
-           "unknown with no source = both parents het or uncalled.")
+           "unknown with no source = both parents het or uncalled. One row of panels per family.")
 
 
-def fig_sharing(R, summ, link):
+def fig_sharing(R, F, summ, link):
     fig, axes = plt.subplots(1, 2, figsize=(16, 4.8), gridspec_kw={"width_ratios": [1, 1.8]})
     ax = axes[0]
     if summ is None:
         S.empty_note(ax, "no cohort.sib_ibd_summary.tsv")
     else:
-        lab = list(summ["mild"] + " vs " + summ["severe"]) + ["expected (full sibs)"]
-        vals = np.vstack([summ[["frac_IBD0", "frac_IBD1", "frac_IBD2"]].astype(float).values * 100, [[25, 50, 25]]])
-        left = np.zeros(len(lab))
-        for k, st in enumerate(("IBD0", "IBD1", "IBD2")):
-            bars = ax.barh(range(len(lab)), vals[:, k], left=left, height=0.6, color=S.IBD_COLORS[st],
-                           label=S.IBD_LABEL[st], edgecolor=S.SURFACE, linewidth=1)
-            for b, v, l0 in zip(bars, vals[:, k], left):
-                if v >= 6:
-                    ax.text(l0 + v / 2, b.get_y() + b.get_height() / 2, "%.0f%%" % v, ha="center", va="center",
-                            fontsize=7, color="#ffffff" if st != "IBD0" else S.INK)
-            left += vals[:, k]
-        ax.set_yticks(range(len(lab)))
-        ax.set_yticklabels(lab)
-        ax.set_xlim(0, 100)
-        ax.set_xlabel("% of the genome with both parents' sharing known")
-        ax.set_title("Sibling IBD")
-        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=3, fontsize=7)
-        ax.grid(axis="y", visible=False)
-        R.table(summ, "sib_ibd_summary")
+        summ = summ.copy()
+        summ["fam"] = [f if f in F.ids else F.of(m) for f, m in zip(summ.get("family", summ["mild"]), summ["mild"])]
+        summ = summ.iloc[np.argsort([F.index(f) for f in summ["fam"]], kind="stable")]
+        series = [("expected (full sibs)", [25, 50, 25], S.NEUTRAL, None)]
+        for f in [f for f in F.ids + [S.UNASSIGNED] if f in set(summ["fam"])]:
+            sub = summ[summ["fam"] == f]
+            for (_, r), c in zip(sub.iterrows(), S.shades(F.color(f), len(sub))):
+                series.append(("%s: %s vs %s" % (F.label(f), r["mild"], r["severe"]),
+                               [100 * float(r["frac_%s" % k]) for k in ("IBD0", "IBD1", "IBD2")], c, None))
+        S.grouped_bars(ax, ["IBD0\n(no copy shared)", "IBD1\n(one copy shared)", "IBD2\n(both copies shared)"],
+                       series, fmt="{:.0f}%")
+        ax.set_ylabel("% of the genome with both parents' sharing known")
+        ax.set_ylim(0, max(70, ax.get_ylim()[1] * 1.1))
+        ax.set_title("Sibling IBD vs expected")
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2, fontsize=7)
+        R.table(summ.drop(columns=["fam"]), "sib_ibd_summary")
 
     ax = axes[1]
     if link is None:
@@ -387,10 +414,11 @@ def fig_sharing(R, summ, link):
         ax.set_xticklabels([t[1] for t in ticks], fontsize=7)
         ax.set_xlabel("chromosome")
         ax.set_ylabel("-log10 p (discordant sibs share less)")
-        ax.set_title("Discordant-sib linkage scan")
+        ax.set_title("Discordant-sib linkage scan (all families combined)")
         ax.grid(axis="x", visible=False)
     R.save(fig, "sharing", "Sibling sharing",
-           "Full sibs average 25% IBD0 / 50% IBD1 / 25% IBD2 (varies by a few % between pairs). Far off = noisy segments.")
+           "Full sibs average 25% IBD0 / 50% IBD1 / 25% IBD2 (varies by a few % between pairs). Far off = noisy segments. "
+           "Colour = family. The linkage scan pools every discordant pair by design (shades = alternate chromosomes).")
 
 
 def main():
@@ -400,6 +428,7 @@ def main():
     ap.add_argument("--fai", help="reference .fai, for chromosome lengths in the paintings")
     ap.add_argument("--shared-window", type=float, default=1e6, help="bp; sib switches this close count as shared")
     ap.add_argument("--skip-origin", action="store_true", help="skip reading the (large) <child>.origin.tsv.gz files")
+    ap.add_argument("--family-json", help="the pipeline's family JSON (default: families from 07_haplotypes)")
     args = ap.parse_args()
 
     H = os.path.join(args.results, "07_haplotypes")
@@ -422,20 +451,21 @@ def main():
         with open(args.fai) as fh:
             lengths = {l.split("\t")[0]: int(l.split("\t")[1]) for l in fh}
 
+    F = S.load_families(args.results, args.family_json)
     R = S.Report(out, "haplotypes")
-    fig_crossovers(R, summ)
-    fig_switch_heatmap(R, summ)
+    fig_crossovers(R, F, summ)
+    fig_switch_heatmap(R, F, summ)
     if seg is not None:
-        fig_segments(R, seg)
-        fig_shared_switches(R, seg, args.shared_window)
-        fig_paintings(R, seg, lengths)
+        fig_segments(R, F, seg)
+        fig_shared_switches(R, F, seg, args.shared_window)
+        fig_paintings(R, F, seg, lengths)
     if not args.skip_origin:
         of = S.find(H, "transmission/*.origin.tsv.gz")
         if of:
-            fig_origin(R, of)
+            fig_origin(R, F, of)
     shp = os.path.join(H, "sharing", "cohort.sib_ibd_summary.tsv")
     lkp = os.path.join(H, "sharing", "cohort.discordant_linkage.tsv")
-    fig_sharing(R, read([shp]) if os.path.exists(shp) else None, read([lkp]) if os.path.exists(lkp) else None)
+    fig_sharing(R, F, read([shp]) if os.path.exists(shp) else None, read([lkp]) if os.path.exists(lkp) else None)
     n = R.close()
     S.log(TAG, "%d figures -> %s (haplotypes.pdf, png/, tables/)" % (n, out))
 

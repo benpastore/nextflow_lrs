@@ -459,7 +459,8 @@ workflow {
             summary_wait_ch.collect().map { 'ready' },
             file(params.results).toAbsolutePath().toString(),
             samtools_fai_index,
-            files("${params.bin}/summary_plots/*.py")
+            files("${params.bin}/summary_plots/*.py"),
+            params.family_json ? file(params.family_json, checkIfExists: true) : file("NO_FILE")
         )
     }
 }
