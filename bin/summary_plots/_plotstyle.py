@@ -8,6 +8,7 @@ missing / unknown.
 """
 import glob
 import gzip
+import json
 import os
 import sys
 
@@ -113,6 +114,7 @@ class Report:
         self.pdf = PdfPages(os.path.join(outdir, name + ".pdf"))
         self.n = 0
         self.name = name
+        self.manifest = []      # (png, title, note) per figure, for make_summary_pptx.py
 
     def save(self, fig, stem, title=None, note=None):
         # place title / note from the axes' real extent (ticks, labels, legends
@@ -131,6 +133,7 @@ class Report:
         self.n += 1
         fn = "%s_%02d_%s.png" % (self.name, self.n, stem)
         fig.savefig(os.path.join(self.outdir, "png", fn), dpi=200, bbox_inches="tight")
+        self.manifest.append({"png": os.path.join("png", fn), "title": title or stem, "note": note or ""})
         self.pdf.savefig(fig, bbox_inches="tight")
         plt.close(fig)
 
@@ -139,4 +142,6 @@ class Report:
 
     def close(self):
         self.pdf.close()
+        with open(os.path.join(self.outdir, "figures.json"), "w") as fh:
+            json.dump({"report": self.name, "figures": self.manifest}, fh, indent=1)
         return self.n

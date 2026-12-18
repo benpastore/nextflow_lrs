@@ -154,39 +154,51 @@ def fig_switch_heatmap(R, summ):
 
 
 def fig_segments(R, seg):
-    fig, axes = plt.subplots(1, 2, figsize=(14, 4.5))
+    """One row per family (shared axes, so families compare directly):
+    segment length distribution, and support vs disagreement per segment."""
     s = autosomal(seg).copy()
     s["length"] = (s["end"] - s["start"]).clip(lower=1)
-    ax = axes[0]
-    bins = np.logspace(0, np.log10(s["length"].max() + 1), 60)
-    for role in ("father", "mother"):
-        v = s.loc[s["parent_role"] == role, "length"]
-        ax.hist(v, bins=bins, histtype="step", linewidth=2, color=ROLE_COLOR[role],
-                label="%s (n=%d, median %.1f Mb)" % ("paternal" if role == "father" else "maternal",
-                                                     len(v), v.median() / 1e6 if len(v) else 0))
-    ax.axvline(1e6, color=S.AXIS, linestyle="--", linewidth=1)
-    ax.annotate("1 Mb", (1e6, ax.get_ylim()[1] * 0.95), xytext=(3, 0), textcoords="offset points",
-                fontsize=7, color=S.INK2)
-    ax.set_xscale("log")
-    ax.set_xlabel("segment length (bp)")
-    ax.set_ylabel("segments")
-    ax.set_title("Transmission segment lengths")
-    ax.legend()
-
-    ax = axes[1]
     s["mm_pct"] = 100 * s["n_mismatch"] / s["n_informative"].replace(0, np.nan)
-    for role in ("father", "mother"):
-        ss = s[s["parent_role"] == role]
-        ax.scatter(ss["n_informative"], ss["mm_pct"], s=10, alpha=0.5, color=ROLE_COLOR[role],
-                   edgecolor="none", label="paternal" if role == "father" else "maternal")
-    ax.set_xscale("log")
-    ax.set_xlabel("informative sites in the segment")
-    ax.set_ylabel("mismatching sites (%)")
-    ax.set_title("Segment support vs disagreement")
-    ax.legend()
-    R.table(s.groupby(["child", "parent_role"])["length"].describe().reset_index(), "segment_lengths")
-    R.save(fig, "segments", "Transmission segments",
-           "Real inherited segments are mostly tens of Mb. Many short, weakly supported segments = noise.")
+    fams = sorted(s["family"].unique())
+    fig, axes = plt.subplots(len(fams), 2, figsize=(14, 3.8 * len(fams)), squeeze=False,
+                             sharex="col", sharey="col")
+    fig.subplots_adjust(hspace=0.45)
+    lo = max(s["length"].min() * 0.8, 1e3) if len(s) else 1e3
+    bins = np.logspace(np.log10(lo), np.log10(max(s["length"].max(), lo * 10) + 1), 50)
+    for i, fam in enumerate(fams):
+        f = s[s["family"] == fam]
+        kids = ", ".join(sorted(f["child"].unique()))
+        ax = axes[i, 0]
+        for role in ("father", "mother"):
+            v = f.loc[f["parent_role"] == role, "length"]
+            ax.hist(v, bins=bins, histtype="step", linewidth=2, color=ROLE_COLOR[role],
+                    label="%s (n=%d, median %.1f Mb)" % ("paternal" if role == "father" else "maternal",
+                                                         len(v), v.median() / 1e6 if len(v) else 0))
+        ax.axvline(1e6, color=S.AXIS, linestyle="--", linewidth=1)
+        ax.set_xscale("log")
+        ax.set_ylabel("segments")
+        ax.set_title("%s: segment lengths (%s)" % (fam, kids))
+        ax.legend(fontsize=7)
+
+        ax = axes[i, 1]
+        for role in ("father", "mother"):
+            ff = f[f["parent_role"] == role]
+            ax.scatter(ff["n_informative"], ff["mm_pct"], s=10, alpha=0.5, color=ROLE_COLOR[role],
+                       edgecolor="none", label="paternal" if role == "father" else "maternal")
+        ax.set_xscale("log")
+        ax.set_ylabel("mismatching sites (%)")
+        ax.set_title("%s: support vs disagreement" % fam)
+        ax.legend(fontsize=7)
+    axes[-1, 0].set_xlabel("segment length (bp; dashed = 1 Mb)")
+    axes[-1, 1].set_xlabel("informative sites in the segment")
+    for ax in axes[:, 0]:
+        ax.xaxis.set_tick_params(labelbottom=True)
+    for ax in axes[:, 1]:
+        ax.xaxis.set_tick_params(labelbottom=True)
+    R.table(s.groupby(["family", "child", "parent_role"])["length"].describe().reset_index(), "segment_lengths")
+    R.save(fig, "segments", "Transmission segments by family",
+           "Real inherited segments are mostly tens of Mb. Many short, weakly supported segments = noise. "
+           "Axes are shared between families.")
 
 
 def switch_positions(seg):

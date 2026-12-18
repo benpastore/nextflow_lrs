@@ -11,6 +11,7 @@
  6. modifiers    mild vs severe variants -> recurrence -> AlphaGenome / AlphaMissense
  7. comparisons  methylation, repeats, CNV, paraphase
  8. integration  gene ranking + parent of origin (<results>/10_modifier_analysis)
+ 9. summary      figures + PowerPoint deck (<results>/summary_plots)
 */
 
 def helpMessage() {
@@ -69,6 +70,8 @@ def helpMessage() {
     --run_snpeff [bool]                 snpEff + population AF annotation of the master VCFs (default: true)
     --run_cnv_compare / --run_repeat_compare [bool]   mild vs severe Spectre / Straglr comparison
     --run_read_length_plot [bool]       Read-length histogram + N50 per sample (default: true)
+    --run_summary_plots [bool]          Summary figures + summary_plots.pptx at the end (<results>/summary_plots)
+                                         (default: true); --summary_plots_args passes options, e.g. "--background"
 
     See nextflow.config for every remaining option (paraphase, 1000 Genomes AF,
     CNV/repeat/methylation thresholds, ...).
@@ -97,6 +100,7 @@ include { SV_TRIO_ORIGIN } from '../../modules/sv_trio_origin/main.nf'
 include { FAMILY_VCF } from '../../modules/family_vcf/main.nf'
 include { TRANSMISSION_HMM; SIB_SHARING } from '../../modules/transmission/main.nf'
 include { MODIFIER_INTEGRATION } from '../../modules/modifier/main.nf'
+include { SUMMARY_PLOTS } from '../../modules/summary_plots/main.nf'
 
 /* subworkflows */
 include { pod5_basecall } from '../../subworkflows/pod5.nf'
@@ -180,8 +184,11 @@ workflow {
     ont_ch = SAMTOOLS_CONVERT_BAM_TO_FASTQ.out.samtool_convert_unalbam2fastq   // (sid, unal_bam, fastq)
 
     NANOPLOT_RAW( ont_ch )
+    // every output the summary plots (9) read; they start once all of these exist
+    summary_wait_ch = NANOPLOT_RAW.out[0]
     if (params.run_read_length_plot) {
         READ_LENGTH_PLOT( ont_ch, file("${params.bin}/plot_read_length.py") )
+        summary_wait_ch = summary_wait_ch.mix( READ_LENGTH_PLOT.out.stats_ch, READ_LENGTH_PLOT.out.counts_ch )
     }
 
     // methylation needs the raw (pre-HERRO) reads -- HERRO drops the MM/ML tags
@@ -208,6 +215,7 @@ workflow {
     ////////////////// 3. ALIGNMENT, VARIANT CALLING, PHASING /////////////////////
     minimap2( reference_index, reads_ch.map { sid, unal_bam, fastq -> tuple(sid, fastq) } )
     clair3( samtools_fai_index, minimap2.out.bams )
+    summary_wait_ch = summary_wait_ch.mix( minimap2.out.bams )
 
     sniffles( minimap2.out.bams )
 
@@ -294,6 +302,8 @@ workflow {
         sib_ibd_ch     = SIB_SHARING.out.ibd_segments_ch
         sib_parent_ch  = SIB_SHARING.out.parent_segments_ch
         sib_linkage_ch = SIB_SHARING.out.linkage_ch
+        summary_wait_ch = summary_wait_ch.mix( TRANSMISSION_HMM.out.segments_ch, TRANSMISSION_HMM.out.origin_ch,
+                                               sib_ibd_ch, sib_linkage_ch )
 
         // 4d parent of origin per SV
         SV_TRIO_ORIGIN(
@@ -325,6 +335,7 @@ workflow {
                       parents ? parents[0] : no_file, parents ? parents[1] : no_file,
                       sv_tsv ?: no_file, org_tsv ?: no_file) }
     )
+    summary_wait_ch = summary_wait_ch.mix( consolidate_variants.out.consolidated_ch )
 
     if (params.run_snpeff) {
         if (!params.snpeff_db) { exit 1, 'params.snpeff_db not set!' }
@@ -339,6 +350,7 @@ workflow {
             kg_af_vcf_ch = kg_af.out.kg_af_ch
         }
         allele_frequency( snpeff.out.snpeff_vcf_ch, kg_af_vcf_ch )
+        summary_wait_ch = summary_wait_ch.mix( allele_frequency.out.af_vcf )
     }
 
     def cmp_gtf_path = params.cnv_repeat_gtf ?: params.snpeff_gtf
@@ -366,6 +378,8 @@ workflow {
                 )
                 int_passing_ch  = modifier_analysis.out.passing_genes_ch
                 int_variants_ch = modifier_analysis.out.modifier_variants_ch
+                summary_wait_ch = summary_wait_ch.mix( modifier_analysis.out.passing_genes_ch,
+                                                       modifier_analysis.out.modifier_variants_ch )
 
                 // 6c. AlphaGenome / AlphaMissense on recurrent genes
                 if (params.run_alphagenome || params.run_alphagenome_api || params.alphamissense_tsv) {
@@ -393,6 +407,7 @@ workflow {
                 file(cmp_gtf_path, checkIfExists: true)
             )
             int_meth_ch = methylation_compare.out.flagged_ch
+            summary_wait_ch = summary_wait_ch.mix( int_meth_ch )
         }
     }
 
@@ -407,6 +422,7 @@ workflow {
             params.repeat_known_loci_bed ? file(params.repeat_known_loci_bed, checkIfExists: true) : file("NO_FILE")
         )
         int_repeat_ch = repeat_compare.out.repeat_pairs_ch
+        summary_wait_ch = summary_wait_ch.mix( repeat_compare.out.repeat_gene_summary_ch, int_repeat_ch )
     }
 
     // 7c. CNV -- Spectre
@@ -416,6 +432,7 @@ workflow {
         if (!cmp_gtf_path) { exit 1, 'params.cnv_repeat_gtf (or params.snpeff_gtf) must be set for run_cnv_compare' }
         cnv_compare( file(params.family_json), spectre.out.spectre_vcf_ch, file(cmp_gtf_path, checkIfExists: true) )
         int_cnv_ch = cnv_compare.out.cnv_pairs_ch
+        summary_wait_ch = summary_wait_ch.mix( cnv_compare.out.cnv_gene_cn_ch, cnv_compare.out.cnv_gene_summary_ch, int_cnv_ch )
     }
 
     // 7d. PARAPHASE
@@ -431,6 +448,18 @@ workflow {
             file("${params.bin}/_modifier_common.py"),
             file("${params.bin}/_cnv_repeat_common.py"),
             file("${params.bin}/modifier_integration.py")
+        )
+        summary_wait_ch = summary_wait_ch.mix( MODIFIER_INTEGRATION.out.evidence_ch, MODIFIER_INTEGRATION.out.ranking_ch )
+    }
+
+    ////////////////// 9. SUMMARY FIGURES + POWERPOINT /////////////////////
+    // <results>/summary_plots: qc/, haplotypes/, modifier/ and summary_plots.pptx
+    if (params.run_summary_plots) {
+        SUMMARY_PLOTS(
+            summary_wait_ch.collect().map { 'ready' },
+            file(params.results).toAbsolutePath().toString(),
+            samtools_fai_index,
+            files("${params.bin}/summary_plots/*.py")
         )
     }
 }

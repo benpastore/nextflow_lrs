@@ -5,8 +5,9 @@ Run every summary plot script on one results directory.
     make_summary_plots.py <results_dir> [-o OUT] [--fai ref.fa.fai] [--background] [--skip-alignment]
 
 Writes OUT/modifier, OUT/haplotypes, OUT/qc (default OUT = <results>/summary_plots),
-each with a combined PDF, png/ and tables/. A script that fails is reported
-and the others still run.
+each with a combined PDF, png/ and tables/, then OUT/summary_plots.pptx with
+every figure (needs python-pptx; --no-pptx to skip). A script that fails is
+reported and the others still run.
 """
 import argparse
 import os
@@ -24,6 +25,7 @@ def main():
     ap.add_argument("--background", action="store_true", help="genome-wide region counts from the snpEff VCFs (slow)")
     ap.add_argument("--skip-alignment", action="store_true", help="skip the BAM-based alignment figures")
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--no-pptx", action="store_true", help="don't build summary_plots.pptx")
     args = ap.parse_args()
     out = args.outdir or os.path.join(args.results, "summary_plots")
     fai = ["--fai", args.fai] if args.fai else []
@@ -40,6 +42,12 @@ def main():
         sys.stderr.write("\n== %s\n" % " ".join(cmd))
         if subprocess.call(cmd) != 0:
             failed.append(script)
+    if not args.no_pptx:
+        cmd = [sys.executable, os.path.join(HERE, "make_summary_pptx.py"), out,
+               "--source", os.path.abspath(args.results)]
+        sys.stderr.write("\n== %s\n" % " ".join(cmd))
+        if subprocess.call(cmd) != 0:
+            failed.append("make_summary_pptx.py")
     if failed:
         sys.exit("failed: " + ", ".join(failed))
 
