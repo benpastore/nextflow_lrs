@@ -182,6 +182,34 @@ process SAMTOOLS_FASTQ_TO_BAM {
     """
 }
 
+process FASTQ_TO_UNAL_BAM {
+
+    // design rows with ONT_UNAL_BAM = NA: unaligned BAM built from the fastq
+    tag "$sampleID"
+    label 'samtools_high'
+
+    publishDir "${params.results}/03_prep/fastq_to_unal_bam", mode: params.publish_mode
+
+    input:
+        tuple val(sampleID), path(fastq)
+
+    output:
+        tuple val(sampleID), path(fastq), path("*.unal.bam"), emit : unal_bam_ch
+
+    script:
+    def name = fastq.name.replaceAll(/\.(fastq|fq)(\.gz)?$/, '')
+    """
+    #!/bin/bash
+    set -euo pipefail
+
+    # -T keeps MM/ML/MN methylation tags from the fastq comments, if present
+    # (the tags SAMTOOLS_CONVERT_BAM_TO_FASTQ writes back out)
+    rg_line=\$(printf '@RG\\tID:%s\\tSM:%s' "${name}" "${sampleID}")
+    samtools import -@ ${task.cpus} -T MM,ML,MN -r "\$rg_line" \\
+        -o ${name}.unal.bam ${fastq}
+    """
+}
+
 process MERGE_INPUTS {
 
     tag "merge_inputs"

@@ -26,7 +26,8 @@ def helpMessage() {
     --results [dir]                     Results directory
     --genome [file]                     Reference fasta (T2T-CHM13 by default -- see nextflow.config)
     -profile [str]                      local / cluster
-    --design [file]                     Comma-separated: sample, ONT fastq, ONT unaligned bam (rows per sample are merged)
+    --design [file]                     Tab-separated: SAMPLE, ONT (fastq), ONT_UNAL_BAM (rows per sample are merged;
+                                         ONT_UNAL_BAM = NA or empty -> built from the fastq)
       or --pod5_design [file]           Comma-separated: sample,pod5 directory -- basecalls with dorado (wins if both set)
 
     Basecalling / trimming:
@@ -87,7 +88,7 @@ nextflow.enable.dsl=2
 
 /* modules */
 include { DESIGN_INPUT } from '../../modules/parse_design/main.nf'
-include { MERGE_INPUTS; SAMTOOLS_CONVERT_BAM_TO_FASTQ; INDEX_REFERENCE } from '../../modules/samtools/main.nf'
+include { MERGE_INPUTS; FASTQ_TO_UNAL_BAM; SAMTOOLS_CONVERT_BAM_TO_FASTQ; INDEX_REFERENCE } from '../../modules/samtools/main.nf'
 include { DORADO_TRIM } from '../../modules/dorado/main.nf'
 include { NANOPLOT_RAW } from '../../modules/nanoplot/main.nf'
 include { READ_LENGTH_PLOT } from '../../modules/read_length_plot/main.nf'
@@ -116,9 +117,19 @@ workflow parse_design {
     main :
         DESIGN_INPUT( data )
 
-        ont = DESIGN_INPUT.out.fastq_ch
+        rows = DESIGN_INPUT.out.fastq_ch
             .splitCsv( header: ['sample', 'ont', 'unal_bam'], sep: ",", skip: 1 )
-            .map { row -> [ row.sample, file(row.ont), file(row.unal_bam) ] }
+            .map { row -> [ row.sample.trim(), row.ont.trim(), (row.unal_bam ?: '').trim() ] }
+            .branch { s, ont, bam ->
+                build: bam.toUpperCase() in ['', 'NA', 'NAN', 'NONE']
+                given: true }
+
+        // no unaligned BAM in the design -> build one from the fastq
+        FASTQ_TO_UNAL_BAM( rows.build.map { s, ont, bam -> tuple(s, file(ont, checkIfExists: true)) } )
+
+        ont = rows.given
+            .map { s, ont, bam -> tuple(s, file(ont, checkIfExists: true), file(bam, checkIfExists: true)) }
+            .mix( FASTQ_TO_UNAL_BAM.out.unal_bam_ch )
             .groupTuple()
 
         MERGE_INPUTS( ont )

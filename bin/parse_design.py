@@ -13,7 +13,10 @@ def process_design(file) :
     #df['condition'] = df.apply(lambda row: f"{row['Condition']}", axis = 1)
 
     #fastq = df[['SAMPLE', 'ONT', 'ONT_UNAL_BAM', 'R1_ILLUMINA', 'R2_ILLUMINA']]
-    fastq = df[['SAMPLE', 'ONT', 'ONT_UNAL_BAM']]
+    fastq = df[['SAMPLE', 'ONT', 'ONT_UNAL_BAM']].copy()
+
+    # empty / NA unaligned BAM -> "NA": main.nf builds it from the fastq
+    fastq['ONT_UNAL_BAM'] = fastq['ONT_UNAL_BAM'].fillna('NA')
 
     # to join replicates
     #replicates = df[['simple_name', 'condition']]
