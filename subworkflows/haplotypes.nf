@@ -80,7 +80,8 @@ workflow modifier_analysis {
         gvcf_ch = (use_gvcf ? gvcf : Channel.empty())
             .filter { sid, g -> fam[sid] && fam[sid].phenotype == 'severe' }
             .toSortedList { a, b -> a[0] <=> b[0] }
-        sample_args = child_ch.combine( gvcf_ch.map { [it] } ).map { kids, gv ->
+        // both sides wrapped in a list: combine concatenates its two items, so [kids] + [gv] = [kids, gv]
+        sample_args = child_ch.map { [it] }.combine( gvcf_ch.map { [it] } ).map { kids, gv ->
             (kids.collect { sid, vcf -> "-sample_vcf ${sid}=${vcf.name}" } +
              gv.collect { sid, g -> "-sample_gvcf ${sid}=gvcf/${g.name}" }).join(' ') }
         vcf_files = child_ch.map { kids -> kids.collect { sid, vcf -> vcf } }
